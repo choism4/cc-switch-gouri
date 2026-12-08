@@ -95,6 +95,76 @@ impl FileDialogBuilder {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageDialogKind {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub enum MessageDialogButtons {
+    Ok,
+    OkCancel,
+    YesNo,
+    OkCustom(String),
+    OkCancelCustom(String, String),
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageDialogBuilder {
+    message: String,
+    title: Option<String>,
+    kind: MessageDialogKind,
+    buttons: MessageDialogButtons,
+}
+
+impl MessageDialogBuilder {
+    pub fn title<S: Into<String>>(mut self, title: S) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn kind(mut self, kind: MessageDialogKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn buttons(mut self, buttons: MessageDialogButtons) -> Self {
+        self.buttons = buttons;
+        self
+    }
+
+    pub fn blocking_show(self) -> bool {
+        let kind_str = match self.kind {
+            MessageDialogKind::Info => "info",
+            MessageDialogKind::Warning => "warning",
+            MessageDialogKind::Error => "error",
+        };
+        let (ok_label, cancel_label) = match &self.buttons {
+            MessageDialogButtons::Ok => ("OK".to_string(), String::new()),
+            MessageDialogButtons::OkCancel => ("OK".to_string(), "Cancel".to_string()),
+            MessageDialogButtons::YesNo => ("Yes".to_string(), "No".to_string()),
+            MessageDialogButtons::OkCustom(ok) => (ok.clone(), String::new()),
+            MessageDialogButtons::OkCancelCustom(ok, cancel) => (ok.clone(), cancel.clone()),
+        };
+        let res = tauri::call_host(
+            "dialog_message",
+            &json!({
+                "message": self.message,
+                "title": self.title,
+                "kind": kind_str,
+                "okLabel": ok_label,
+                "cancelLabel": cancel_label,
+            }),
+        );
+        match res {
+            Ok(v) => v.as_bool().unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+}
+
 pub struct Dialog;
 
 impl Dialog {
@@ -104,6 +174,15 @@ impl Dialog {
             file_name: None,
             directory: None,
             title: None,
+        }
+    }
+
+    pub fn message<S: Into<String>>(&self, message: S) -> MessageDialogBuilder {
+        MessageDialogBuilder {
+            message: message.into(),
+            title: None,
+            kind: MessageDialogKind::Info,
+            buttons: MessageDialogButtons::Ok,
         }
     }
 }

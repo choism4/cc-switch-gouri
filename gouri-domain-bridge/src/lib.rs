@@ -121,12 +121,16 @@ mod workbuddy_config;
 #[path = "../../src-tauri/src/zcode_config.rs"]
 mod zcode_config;
 
-#[path = "shell_tray.rs"]
+#[path = "../../src-tauri/src/tray.rs"]
 mod tray;
 #[path = "shell_tray_panel.rs"]
 mod tray_panel;
-#[path = "shell_lightweight.rs"]
+#[path = "../../src-tauri/src/lightweight.rs"]
 mod lightweight;
+#[path = "shell_macos_tray_window.rs"]
+mod macos_tray_window;
+#[path = "shell_window_fit.rs"]
+mod window_fit;
 
 pub use app_config::{AppType, InstalledSkill, McpApps, McpServer, MultiAppConfig, SkillApps};
 pub use codex_config::{
@@ -155,9 +159,14 @@ pub use store::AppState;
 
 use std::ffi::{c_char, CStr, CString};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use serde_json::{json, Value};
 use tauri::{AppConfig, AppHandle, CommandRegistry, Emitter, Manager, Window};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+
+static STARTUP_DEEPLINK: AtomicBool = AtomicBool::new(false);
 
 // ============================================================
 // Upstream Redaction & Lifecycle Helpers (from src-tauri/src/lib.rs)
@@ -295,9 +304,34 @@ pub(crate) fn error_for_log(error: &str) -> String {
         .join("\n")
 }
 
-pub fn save_window_state_before_exit(_app_handle: &AppHandle) {}
+fn window_state_flags() -> StateFlags {
+    let flags = StateFlags::POSITION | StateFlags::MAXIMIZED;
+    #[cfg(not(target_os = "linux"))]
+    let flags = flags | StateFlags::SIZE;
+    flags
+}
 
-pub fn destroy_single_instance_lock(_app_handle: &AppHandle) {}
+fn window_state_unreliable(visible: Option<bool>, minimized: Option<bool>) -> bool {
+    visible == Some(false) && minimized != Some(true)
+}
+
+pub fn save_window_state_before_exit(app_handle: &AppHandle) {
+    if let Some(window) = app_handle.get_webview_window("main") {
+        if window_state_unreliable(window.is_visible().ok(), window.is_minimized().ok()) {
+            log::info!("主窗口处于隐藏状态，跳过保存窗口状态");
+            return;
+        }
+    }
+    if let Err(err) = app_handle.save_window_state(window_state_flags()) {
+        log::error!("退出前保存窗口状态失败: {err}");
+    } else {
+        log::info!("已在退出前保存窗口状态");
+    }
+}
+
+pub fn destroy_single_instance_lock(app_handle: &AppHandle) {
+    tauri_plugin_single_instance::destroy(app_handle);
+}
 
 pub(crate) fn remove_tray_icon_before_exit(_app_handle: &AppHandle) {}
 
@@ -321,6 +355,7 @@ pub fn restart_process(app_handle: &AppHandle) -> ! {
     if let Some(state) = app_handle.try_state::<store::AppState>() {
         let _ = state.db.checkpoint_wal();
     }
+    destroy_single_instance_lock(app_handle);
     app_handle.restart();
 }
 
@@ -334,22 +369,40 @@ async fn update_tray_menu(
 }
 
 fn handle_deeplink_url(app: &AppHandle, url_str: &str) -> bool {
+    handle_deeplink_url_with_focus(app, url_str, true, "host")
+}
+
+fn handle_deeplink_url_with_focus(
+    app: &AppHandle,
+    url_str: &str,
+    focus_main_window: bool,
+    source: &str,
+) -> bool {
     if !url_str.starts_with("ccswitch://") {
         return false;
     }
+    log::info!(
+        "✓ Deep link URL detected from {source}: {}",
+        url_for_log(url_str)
+    );
     let pending = match crate::deeplink::parse_deeplink_url(url_str) {
         Ok(request) => crate::deeplink::PendingDeepLink::Import {
             request: Box::new(request),
         },
-        Err(e) => crate::deeplink::PendingDeepLink::Error {
-            url: url_str.to_string(),
-            error: e.to_string(),
-        },
+        Err(e) => {
+            log::error!("✗ Failed to parse deep link URL: {e}");
+            crate::deeplink::PendingDeepLink::Error {
+                url: url_str.to_string(),
+                error: e.to_string(),
+            }
+        }
     };
     crate::deeplink::set_pending_deeplink(pending);
     let _ = app.emit("deeplink-pending", ());
-    if let Some(win) = app.get_webview_window("main") {
-        tray::reveal_main_window(&win, "deeplink");
+    if focus_main_window {
+        if let Some(win) = app.get_webview_window("main") {
+            tray::reveal_main_window(&win, "deeplink");
+        }
     }
     true
 }
@@ -786,21 +839,266 @@ fn build_registry() -> CommandRegistry {
         ]
 }
 
-fn init_domain_state(app: &AppHandle) -> Result<(), String> {
+fn initialize_common_config_snippets(state: &store::AppState) {
+    for app_type in crate::app_config::AppType::all() {
+        if !state
+            .db
+            .should_auto_extract_config_snippet(&app_type)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if state.proxy_service.live_has_proxy_placeholder(&app_type) {
+            continue;
+        }
+
+        let settings = match crate::services::provider::ProviderService::read_live_settings(
+            app_type.clone(),
+        ) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+
+        match crate::services::provider::ProviderService::extract_common_config_snippet_from_settings(
+            app_type.clone(),
+            &settings,
+        ) {
+            Ok(snippet) if !snippet.is_empty() && snippet != "{}" => {
+                match state.db.set_config_snippet(&app_type, Some(snippet)) {
+                    Ok(()) => {
+                        let _ = state.db.set_config_snippet_cleared(&app_type, false);
+                        log::info!(
+                            "✓ Auto-extracted common config snippet for {}",
+                            app_type.as_str()
+                        );
+                    }
+                    Err(e) => log::warn!(
+                        "✗ Failed to save config snippet for {}: {e}",
+                        app_type.as_str()
+                    ),
+                }
+            }
+            Ok(_) => log::debug!(
+                "○ Live config for {} has no extractable common fields",
+                app_type.as_str()
+            ),
+            Err(e) => log::warn!(
+                "✗ Failed to extract config snippet for {}: {e}",
+                app_type.as_str()
+            ),
+        }
+    }
+
+    let should_run_legacy_migration = state
+        .db
+        .is_legacy_common_config_migrated()
+        .map(|done| !done)
+        .unwrap_or(true);
+
+    if should_run_legacy_migration {
+        for app_type in [
+            crate::app_config::AppType::Claude,
+            crate::app_config::AppType::Codex,
+            crate::app_config::AppType::Gemini,
+        ] {
+            if let Err(e) =
+                crate::services::provider::ProviderService::migrate_legacy_common_config_usage_if_needed(
+                    state,
+                    app_type.clone(),
+                )
+            {
+                log::warn!(
+                    "✗ Failed to migrate legacy common-config usage for {}: {e}",
+                    app_type.as_str()
+                );
+            }
+        }
+
+        if let Err(e) = state.db.set_legacy_common_config_migrated(true) {
+            log::warn!("✗ Failed to persist legacy common-config migration flag: {e}");
+        }
+    }
+}
+
+fn is_chinese_locale() -> bool {
+    std::env::var("LANG")
+        .or_else(|_| std::env::var("LC_ALL"))
+        .or_else(|_| std::env::var("LC_MESSAGES"))
+        .map(|lang| {
+            lang.split(['-', '_', '.', '@'])
+                .next()
+                .is_some_and(|language| language.eq_ignore_ascii_case("zh"))
+        })
+        .unwrap_or(false)
+}
+
+fn show_migration_error_dialog(app: &AppHandle, error: &str) -> bool {
+    let title = if is_chinese_locale() {
+        "配置迁移失败"
+    } else {
+        "Migration Failed"
+    };
+    let message = if is_chinese_locale() {
+        format!(
+            "从旧版本迁移配置时发生错误：\n\n{error}\n\n\
+            您的数据尚未丢失，旧配置文件仍然保留。\n\
+            建议回退到旧版本 CC Switch 以保护数据。"
+        )
+    } else {
+        format!(
+            "An error occurred while migrating configuration:\n\n{error}\n\n\
+            Your data is NOT lost - the old config file is still preserved."
+        )
+    };
+    let retry_text = if is_chinese_locale() { "重试" } else { "Retry" };
+    let exit_text = if is_chinese_locale() { "退出" } else { "Exit" };
+    app.dialog()
+        .message(&message)
+        .title(title)
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            retry_text.to_string(),
+            exit_text.to_string(),
+        ))
+        .blocking_show()
+}
+
+fn show_database_init_error_dialog(
+    app: &AppHandle,
+    db_path: &std::path::Path,
+    error: &str,
+) -> bool {
+    let title = if is_chinese_locale() {
+        "数据库初始化失败"
+    } else {
+        "Database Initialization Failed"
+    };
+    let message = if is_chinese_locale() {
+        format!(
+            "初始化数据库或迁移数据库结构时发生错误：\n\n{error}\n\n\
+            数据库文件路径：\n{db}",
+            db = db_path.display()
+        )
+    } else {
+        format!(
+            "An error occurred while initializing or migrating the database:\n\n{error}\n\n\
+            Database file path:\n{db}",
+            db = db_path.display()
+        )
+    };
+    let retry_text = if is_chinese_locale() { "重试" } else { "Retry" };
+    let exit_text = if is_chinese_locale() { "退出" } else { "Exit" };
+    app.dialog()
+        .message(&message)
+        .title(title)
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            retry_text.to_string(),
+            exit_text.to_string(),
+        ))
+        .blocking_show()
+}
+
+fn init_domain_state(app: &AppHandle, startup_args: &[String]) -> Result<(), String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     app_store::refresh_app_config_dir_override(app);
     panic_hook::init_app_config_dir(crate::config::get_app_config_dir());
+    log::set_max_level(log::LevelFilter::Info);
     usage_events::init(app.clone());
 
-    let db = Arc::new(
-        crate::database::Database::init().map_err(|e| format!("Failed to init database: {e}"))?,
-    );
+    let app_config_dir = crate::config::get_app_config_dir();
+    let db_path = app_config_dir.join("cc-switch.db");
+    let json_path = app_config_dir.join("config.json");
 
-    if let Ok(log_config) = db.get_log_config() {
-        log::set_max_level(log_config.to_level_filter());
+    let has_json = json_path.exists();
+    let has_db = db_path.exists();
+
+    let migration_config = if !has_db && has_json {
+        log::info!("检测到旧版配置文件，验证配置文件...");
+        loop {
+            match crate::app_config::MultiAppConfig::load() {
+                Ok(config) => {
+                    log::info!("✓ 配置文件加载成功");
+                    break Some(config);
+                }
+                Err(e) => {
+                    log::error!("加载旧配置文件失败: {e}");
+                    if !show_migration_error_dialog(app, &e.to_string()) {
+                        return Err(format!("Migration cancelled by user: {e}"));
+                    }
+                }
+            }
+        }
     } else {
-        log::set_max_level(log::LevelFilter::Info);
+        None
+    };
+
+    // 预检：数据库版本过新时，先于任何 schema 写操作进入恢复界面
+    match crate::database::Database::stored_user_version_exceeds_supported(&db_path) {
+        Ok(Some(version)) => {
+            log::warn!("数据库版本过新（v{version}），引导用户在应用内升级应用");
+            crate::init_status::set_init_error(crate::init_status::InitErrorPayload {
+                path: db_path.display().to_string(),
+                error: format!(
+                    "数据库版本过新（{version}），当前应用仅支持 {}，请升级应用后再尝试。",
+                    crate::database::SCHEMA_VERSION
+                ),
+                kind: Some("db_version_too_new".to_string()),
+                db_version: Some(version),
+                supported_version: Some(crate::database::SCHEMA_VERSION),
+            });
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(not(target_os = "linux"))]
+                crate::window_fit::fit_to_work_area(&window);
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(e) => {
+            log::warn!("预检数据库版本失败，继续正常初始化流程: {e}");
+        }
+    }
+
+    let db = loop {
+        match crate::database::Database::init() {
+            Ok(db) => break Arc::new(db),
+            Err(e) => {
+                log::error!("Failed to init database: {e}");
+                if !show_database_init_error_dialog(app, &db_path, &e.to_string()) {
+                    return Err(format!("Failed to init database: {e}"));
+                }
+            }
+        }
+    };
+
+    match db.get_log_config() {
+        Ok(log_config) => {
+            log::set_max_level(log_config.to_level_filter());
+        }
+        Err(e) => {
+            log::set_max_level(log::LevelFilter::Info);
+            log::warn!("读取日志配置失败，已回退到 info: {e}");
+        }
+    }
+
+    if let Some(config) = migration_config {
+        log::info!("开始执行数据迁移...");
+        match db.migrate_from_json(&config) {
+            Ok(_) => {
+                log::info!("✓ 配置迁移成功");
+                crate::init_status::set_migration_success();
+                let archive_path = json_path.with_extension("json.migrated");
+                if let Err(e) = std::fs::rename(&json_path, &archive_path) {
+                    log::warn!("归档旧配置文件失败: {e}");
+                }
+            }
+            Err(e) => {
+                log::error!("配置迁移失败: {e}，将从现有配置导入");
+            }
+        }
     }
 
     let app_state = AppState::new(db);
@@ -811,35 +1109,147 @@ fn init_domain_state(app: &AppHandle) -> Result<(), String> {
 
     let _ = app_state.db.init_default_skill_repos();
 
-    // Auto-import live configs & seed official presets (Claude / Codex / Gemini / OpenCode / ...)
-    for app_type in [
-        AppType::Claude,
-        AppType::Codex,
-        AppType::Gemini,
-        AppType::OpenCode,
-    ] {
+    match app_state.db.get_setting("skills_ssot_migration_pending") {
+        Ok(Some(flag)) if flag == "true" || flag == "1" => {
+            let has_existing = app_state
+                .db
+                .get_all_installed_skills()
+                .map(|skills| !skills.is_empty())
+                .unwrap_or(false);
+            if has_existing {
+                let _ = app_state
+                    .db
+                    .set_setting("skills_ssot_migration_pending", "false");
+            } else {
+                match crate::services::skill::migrate_skills_to_ssot(&app_state.db) {
+                    Ok(count) => {
+                        if count > 0 {
+                            crate::init_status::set_skills_migration_result(count);
+                        }
+                        let _ = app_state
+                            .db
+                            .set_setting("skills_ssot_migration_pending", "false");
+                    }
+                    Err(e) => {
+                        log::warn!("✗ Failed to auto import legacy skills to SSOT: {e}");
+                        crate::init_status::set_skills_migration_error(e.to_string());
+                    }
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!("✗ Failed to read skills migration flag: {e}"),
+    }
+
+    let first_run_already_confirmed = crate::settings::get_settings()
+        .first_run_notice_confirmed
+        .unwrap_or(false);
+    let fresh_install_at_startup = app_state.db.is_providers_empty().unwrap_or(false);
+
+    for app_type in
+        crate::app_config::AppType::all().filter(crate::services::provider::imports_default_config)
+    {
+        if !crate::services::provider::should_import_default_config_on_startup(
+            &app_state,
+            &app_type,
+        )
+        .unwrap_or(false)
+        {
+            continue;
+        }
         let _ = ProviderService::import_default_config(&app_state, app_type.clone());
     }
 
-    // Import MCP servers if table is empty
+    if let Err(error) = crate::services::provider::initialize_dsh_profiles(&app_state) {
+        log::warn!("Initializing DeepSeek Harness profiles failed: {error}");
+    }
+
+    if let Err(e) = app_state.db.init_default_official_providers() {
+        log::warn!("✗ Failed to seed official providers: {e}");
+    }
+
+    {
+        let db_for_codex_history_migration = app_state.db.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = crate::codex_history_migration::maybe_migrate_codex_third_party_history_provider_bucket(
+                &db_for_codex_history_migration,
+            );
+            let _ = crate::codex_history_migration::maybe_migrate_codex_provider_template_bucket(
+                &db_for_codex_history_migration,
+            );
+            let _ = crate::codex_history_migration::maybe_migrate_codex_legacy_official_history_to_openai_bucket();
+            let _ = crate::codex_history_migration::maybe_migrate_codex_official_history_to_unified_bucket();
+        });
+    }
+
+    if !first_run_already_confirmed && fresh_install_at_startup {
+        log::info!("✓ First-run welcome notice pending");
+    }
+
+    let _ = crate::services::provider::import_opencode_providers_from_live(&app_state);
+    let _ = crate::services::provider::import_openclaw_providers_from_live(&app_state);
+    let _ = crate::services::provider::import_hermes_providers_from_live(&app_state);
+    let _ = crate::services::provider::import_pi_providers_from_live(&app_state);
+    let _ = crate::services::provider::import_omp_providers_from_live(&app_state);
+    let _ = crate::services::provider::import_zcode_providers_from_live(&app_state);
+
+    {
+        let has_omo = app_state
+            .db
+            .get_all_providers(&AppType::OpenCode)
+            .map(|providers| providers.values().any(|p| p.category.as_deref() == Some("omo")))
+            .unwrap_or(true);
+        if !has_omo {
+            let _ = crate::services::OmoService::import_from_local(
+                &app_state,
+                &crate::services::omo::STANDARD,
+            );
+        }
+    }
+    {
+        let has_omo_slim = app_state
+            .db
+            .get_all_providers(&AppType::OpenCode)
+            .map(|providers| {
+                providers
+                    .values()
+                    .any(|p| p.category.as_deref() == Some("omo-slim"))
+            })
+            .unwrap_or(true);
+        if !has_omo_slim {
+            let _ = crate::services::OmoService::import_from_local(
+                &app_state,
+                &crate::services::omo::SLIM,
+            );
+        }
+    }
+
     if app_state.db.is_mcp_table_empty().unwrap_or(false) {
         for app_type in [
             AppType::Claude,
             AppType::Codex,
             AppType::Gemini,
+            AppType::GrokBuild,
             AppType::OpenCode,
+            AppType::Hermes,
         ] {
             let _ = crate::services::mcp::McpService::import_from_app(&app_state, &app_type);
         }
     }
 
-    // Import prompts if table is empty
     if app_state.db.is_prompts_table_empty().unwrap_or(false) {
         for app_type in [
             AppType::Claude,
             AppType::Codex,
             AppType::Gemini,
+            AppType::GrokBuild,
             AppType::OpenCode,
+            AppType::OpenClaw,
+            AppType::Hermes,
+            AppType::Pi,
+            AppType::Mcode,
+            AppType::WorkBuddy,
+            AppType::Codebuddy,
         ] {
             let _ = crate::services::prompt::PromptService::import_from_file_on_first_launch(
                 &app_state,
@@ -847,6 +1257,28 @@ fn init_domain_state(app: &AppHandle) -> Result<(), String> {
             );
         }
     }
+
+    if let Err(e) = app_store::migrate_app_config_dir_from_settings(app) {
+        log::warn!("迁移 app_config_dir 失败: {e}");
+    }
+
+    let mut startup_deeplink = false;
+    for arg in startup_args {
+        if handle_deeplink_url_with_focus(app, arg, false, "startup args") {
+            startup_deeplink = true;
+            break;
+        }
+    }
+    STARTUP_DEEPLINK.store(startup_deeplink, Ordering::Release);
+
+    crate::services::auto_sync::start_worker::<crate::services::webdav_auto_sync::WebDavAutoSync>(
+        app_state.db.clone(),
+        app.clone(),
+    );
+    crate::services::auto_sync::start_worker::<crate::services::s3_auto_sync::S3AutoSync>(
+        app_state.db.clone(),
+        app.clone(),
+    );
 
     let data_dir = crate::config::get_app_config_dir();
     let copilot_auth_manager =
@@ -863,9 +1295,17 @@ fn init_domain_state(app: &AppHandle) -> Result<(), String> {
         crate::services::claude_account::ClaudeAccountManager::new(data_dir.clone());
 
     let proxy_url = app_state.db.get_global_proxy_url().ok().flatten();
-    if crate::proxy::http_client::init(proxy_url.as_deref()).is_err() {
+    if let Err(e) = crate::proxy::http_client::init(proxy_url.as_deref()) {
+        log::error!("[GlobalProxy] Failed to initialize with saved config: {e}");
+        if proxy_url.is_some() {
+            let _ = app_state.db.set_global_proxy_url(None);
+        }
         let _ = crate::proxy::http_client::init(None);
     }
+
+    let db_for_claude_recover = app_state.db.clone();
+    let data_dir_for_claude = data_dir.clone();
+    let codebuddy_for_recover = codebuddy_manager.clone();
 
     app.manage(app_state);
     app.manage(services::kimi_oauth::KimiOAuthManager::default());
@@ -881,12 +1321,123 @@ fn init_domain_state(app: &AppHandle) -> Result<(), String> {
     app.manage(commands::CodebuddyAccountState(codebuddy_manager));
     app.manage(commands::ClaudeAccountState(Arc::new(claude_manager)));
 
+    tauri::async_runtime::spawn(async move {
+        match codebuddy_for_recover.recover_stale_marker().await {
+            Ok(true) => log::info!("[CodebuddyAccount] 已恢复上次未完成登录前的登录"),
+            Ok(false) => {}
+            Err(error) => log::warn!("[CodebuddyAccount] 恢复登出标记失败: {error}"),
+        }
+    });
+
+    std::thread::spawn(move || {
+        crate::services::provider::claude_official::recover_login_switch(&db_for_claude_recover);
+        crate::services::claude_account::sync_all_shared(&data_dir_for_claude)
+    });
+
+    crate::app_update::spawn_background_loop(app.clone());
+
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app_handle.state::<AppState>();
+
+        if let Err(e) =
+            crate::services::provider::ProviderService::scrub_leaked_gemini_common_config(&state)
+                .await
+        {
+            log::warn!("清理 Gemini 通用配置泄漏凭据失败: {e}");
+        }
+
+        initialize_common_config_snippets(&state);
+
         crate::mode::controller::startup(&state).await;
+
+        if let Err(e) = crate::services::provider::agy_direct::migrate_legacy_launcher(&state.db) {
+            log::warn!("清理旧版 agy 启动器失败: {e}");
+        }
+
         crate::tray::mark_startup_settled(&app_handle);
+
+        crate::services::provider::codex_official_models::start_background_checks(
+            state.inner().clone(),
+        );
+
+        let db_for_timer = state.db.clone();
+        tauri::async_runtime::spawn(async move {
+            const PERIODIC_MAINTENANCE_INTERVAL_SECS: u64 = 24 * 60 * 60;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                PERIODIC_MAINTENANCE_INTERVAL_SECS,
+            ));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let db = db_for_timer.clone();
+                match tauri::async_runtime::spawn_blocking(move || db.periodic_backup_if_needed())
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => log::warn!("Periodic maintenance failed: {e}"),
+                    Err(e) => log::warn!("Periodic maintenance task failed: {e}"),
+                }
+            }
+        });
+
+        let db_for_session_sync = state.db.clone();
+        tauri::async_runtime::spawn(async move {
+            const SESSION_SYNC_INTERVAL_SECS: u64 = 10 * 60;
+
+            async fn run_session_sync(
+                db: std::sync::Arc<crate::database::Database>,
+                backfill: bool,
+            ) {
+                if !backfill && !crate::settings::get_settings().session_auto_sync_enabled {
+                    return;
+                }
+                let _guard = crate::services::session_usage::session_sync_mutex()
+                    .lock()
+                    .await;
+                let task = tauri::async_runtime::spawn_blocking(move || {
+                    if backfill {
+                        if let Err(error) = db.backfill_missing_usage_costs() {
+                            log::warn!("Usage cost startup backfill failed: {error}");
+                        }
+                    }
+                    if !crate::settings::get_settings().session_auto_sync_enabled {
+                        return crate::services::session_usage::SessionSyncResult::default();
+                    }
+                    crate::services::session_usage::sync_all_unlocked(&db)
+                });
+                match task.await {
+                    Ok(result) if !result.errors.is_empty() => {
+                        log::warn!(
+                            "Session usage sync completed with {} error(s)",
+                            result.errors.len()
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => log::warn!("Session usage blocking task failed: {error}"),
+                }
+            }
+
+            run_session_sync(db_for_session_sync.clone(), true).await;
+
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                SESSION_SYNC_INTERVAL_SECS,
+            ));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                run_session_sync(db_for_session_sync.clone(), false).await;
+            }
+        });
     });
+
+    let settings = crate::settings::get_settings();
+    if settings.lightweight_mode && !startup_deeplink {
+        if let Err(e) = crate::lightweight::enter_lightweight_mode(app) {
+            log::error!("启动时恢复轻量模式失败: {e}");
+        }
+    }
 
     Ok(())
 }
@@ -923,6 +1474,7 @@ pub extern "C" fn bridge_init(config_json: *const c_char) -> i32 {
         return 0;
     }
     let mut cfg = AppConfig::default();
+    let mut startup_args: Vec<String> = Vec::new();
     if !config_json.is_null() {
         if let Ok(s) = unsafe { CStr::from_ptr(config_json) }.to_str() {
             if let Ok(v) = serde_json::from_str::<Value>(s) {
@@ -937,6 +1489,13 @@ pub extern "C" fn bridge_init(config_json: *const c_char) -> i32 {
                 if let Some(ver) = v.get("version").and_then(|x| x.as_str()) {
                     cfg.version = Some(ver.to_string());
                 }
+                if let Some(arr) = v.get("args").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        if let Some(a) = item.as_str() {
+                            startup_args.push(a.to_string());
+                        }
+                    }
+                }
             }
         }
     }
@@ -944,7 +1503,7 @@ pub extern "C" fn bridge_init(config_json: *const c_char) -> i32 {
     // Ensure Tokio runtime is ready before domain setup
     let _ = tauri::async_runtime::runtime();
     let app = AppHandle::new(cfg);
-    if let Err(err) = init_domain_state(&app) {
+    if let Err(err) = init_domain_state(&app, &startup_args) {
         eprintln!("[cc_switch_domain] bridge_init error: {err}");
         return -1;
     }
@@ -1028,6 +1587,110 @@ pub extern "C" fn bridge_invoke_window(
         Ok(data) => json!({"ok": true, "data": data}),
         Err(err) => json!({"ok": false, "error": err}),
     };
+    to_c_string(payload.to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn bridge_run_main_task(task_id: u64) -> i32 {
+    if tauri::execute_main_task(task_id) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn bridge_handle_tray_action(event_id_ptr: *const c_char) -> i32 {
+    let Some(ctx) = BRIDGE.get() else {
+        return 0;
+    };
+    if event_id_ptr.is_null() {
+        return 0;
+    }
+    let Ok(event_id) = unsafe { CStr::from_ptr(event_id_ptr) }.to_str() else {
+        return 0;
+    };
+    tray::handle_tray_menu_event(&ctx.app, event_id);
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn bridge_handle_tray_icon_click(
+    button_ptr: *const c_char,
+    state_ptr: *const c_char,
+) -> i32 {
+    let Some(ctx) = BRIDGE.get() else {
+        return 0;
+    };
+    let button_str = if button_ptr.is_null() {
+        "Left"
+    } else {
+        unsafe { CStr::from_ptr(button_ptr) }
+            .to_str()
+            .unwrap_or("Left")
+    };
+    let state_str = if state_ptr.is_null() {
+        "Up"
+    } else {
+        unsafe { CStr::from_ptr(state_ptr) }
+            .to_str()
+            .unwrap_or("Up")
+    };
+    let button = match button_str {
+        "Right" => tauri::tray::MouseButton::Right,
+        "Middle" => tauri::tray::MouseButton::Middle,
+        _ => tauri::tray::MouseButton::Left,
+    };
+    let button_state = match state_str {
+        "Down" => tauri::tray::MouseButtonState::Down,
+        _ => tauri::tray::MouseButtonState::Up,
+    };
+    let tray_icon = tauri::tray::TrayIcon {
+        id: tray::TRAY_ID.to_string(),
+        app: ctx.app.clone(),
+    };
+    tray::handle_tray_icon_event(
+        &tray_icon,
+        tauri::tray::TrayIconEvent::Click {
+            button,
+            button_state,
+            rect: tauri::Rect::default(),
+        },
+    );
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn bridge_handle_window_focus(label_ptr: *const c_char, focused: i32) -> i32 {
+    let Some(ctx) = BRIDGE.get() else {
+        return 0;
+    };
+    if label_ptr.is_null() {
+        return 0;
+    }
+    let Ok(label) = unsafe { CStr::from_ptr(label_ptr) }.to_str() else {
+        return 0;
+    };
+    tray_panel::handle_focus_change(&ctx.app, label, focused != 0);
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn bridge_get_startup_state() -> *mut c_char {
+    let settings = crate::settings::get_settings();
+    let in_db_recovery = crate::init_status::get_init_error()
+        .map(|p| p.kind.as_deref() == Some("db_version_too_new"))
+        .unwrap_or(false);
+    let payload = json!({
+        "silentStartup": settings.silent_startup,
+        "lightweightMode": settings.lightweight_mode,
+        "minimizeToTrayOnClose": settings.minimize_to_tray_on_close,
+        "nativeTrayMenu": settings.native_tray_menu,
+        "usesNativeMenu": tray_panel::uses_native_menu(),
+        "showInTray": settings.show_in_tray,
+        "dbVersionTooNew": in_db_recovery,
+        "startupDeeplink": STARTUP_DEEPLINK.load(Ordering::Acquire),
+    });
     to_c_string(payload.to_string())
 }
 

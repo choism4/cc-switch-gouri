@@ -1061,6 +1061,7 @@ dependencies = [
  "dirs 5.0.1",
  "gouri-tauri-macros",
  "log",
+ "png",
  "serde",
  "serde_json",
  "tokio",
@@ -2882,6 +2883,7 @@ name = "tauri-plugin-single-instance"
 version = "0.1.0"
 dependencies = [
  "gouri-tauri-shim",
+ "serde_json",
 ]
 
 [[package]]
@@ -2905,6 +2907,7 @@ name = "tauri-plugin-window-state"
 version = "0.1.0"
 dependencies = [
  "gouri-tauri-shim",
+ "serde_json",
 ]
 
 [[package]]

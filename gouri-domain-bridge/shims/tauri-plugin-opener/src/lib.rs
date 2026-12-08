@@ -10,8 +10,14 @@ impl Opener {
         url: U,
         with: Option<W>,
     ) -> Result<(), String> {
-        let _ = with;
-        tauri::call_host("opener_open_url", &json!({ "url": url.as_ref() })).map(|_| ())
+        tauri::call_host(
+            "opener_open_url",
+            &json!({
+                "url": url.as_ref(),
+                "with": with.as_ref().map(|w| w.as_ref()),
+            }),
+        )
+        .map(|_| ())
     }
 
     pub fn open_path<P: AsRef<str>, W: AsRef<str>>(
@@ -19,8 +25,14 @@ impl Opener {
         path: P,
         with: Option<W>,
     ) -> Result<(), String> {
-        let _ = with;
-        tauri::call_host("opener_open_path", &json!({ "path": path.as_ref() })).map(|_| ())
+        tauri::call_host(
+            "opener_open_path",
+            &json!({
+                "path": path.as_ref(),
+                "with": with.as_ref().map(|w| w.as_ref()),
+            }),
+        )
+        .map(|_| ())
     }
 }
 

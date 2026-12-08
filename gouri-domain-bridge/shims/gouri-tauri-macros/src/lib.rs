@@ -116,7 +116,7 @@ pub fn command(_attr: TokenStream, item: TokenStream) -> TokenStream {
                             .or_else(|| __args.get(#param_name));
                         let __cid = ::tauri::internal::parse_channel_id(__raw)
                             .ok_or_else(|| format!("missing or invalid channel argument '{}'", #camel_name))?;
-                        ::tauri::ipc::Channel::from_id(__cid, __app.clone())
+                        ::tauri::ipc::Channel::from_id_with_window(__cid, __app.clone(), __window.label())
                     };
                 });
                 call_args.push(quote! { #arg_var });

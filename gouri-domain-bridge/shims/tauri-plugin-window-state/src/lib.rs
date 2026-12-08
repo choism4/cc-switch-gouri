@@ -1,7 +1,8 @@
+use serde_json::json;
 use tauri::{AppHandle, Runtime, WebviewWindow};
 
 #[derive(Debug, Clone, Copy)]
-pub struct StateFlags(u32);
+pub struct StateFlags(pub u32);
 
 impl StateFlags {
     pub const SIZE: Self = Self(1);
@@ -22,20 +23,31 @@ impl StateFlags {
     }
 }
 
+impl std::ops::BitOr for StateFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
 pub trait AppHandleExt<R: Runtime> {
     fn save_window_state(&self, flags: StateFlags) -> Result<(), String> {
-        let _ = flags;
-        Ok(())
+        tauri::call_host("window_state_save", &json!({ "flags": flags.0 })).map(|_| ())
     }
 }
 
 impl<R: Runtime> AppHandleExt<R> for AppHandle<R> {}
 
 pub trait WindowExt<R: Runtime> {
-    fn restore_state(&self, flags: StateFlags) -> Result<(), String> {
-        let _ = flags;
-        Ok(())
-    }
+    fn restore_state(&self, flags: StateFlags) -> Result<(), String>;
 }
 
-impl<R: Runtime> WindowExt<R> for WebviewWindow<R> {}
+impl<R: Runtime> WindowExt<R> for WebviewWindow<R> {
+    fn restore_state(&self, flags: StateFlags) -> Result<(), String> {
+        tauri::call_host(
+            "window_state_restore",
+            &json!({ "label": self.label(), "flags": flags.0 }),
+        )
+        .map(|_| ())
+    }
+}

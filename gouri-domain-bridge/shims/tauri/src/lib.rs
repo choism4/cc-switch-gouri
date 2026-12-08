@@ -1,6 +1,6 @@
 //! Pure-Rust, zero-WebView, zero-TAO, zero-WRY Tauri v2 domain shim for Gouri Rung 2 bridges.
 //! Delegates all desktop shell / OS UI actions (events, channels, windows, dialogs, opener,
-//! tray, updater, process) back into the Pure Go Gouri v0.3.0 host via C-ABI callbacks.
+//! tray, updater, process, main-thread dispatch) back into the Pure Go Gouri v0.4.0 host via C-ABI callbacks.
 #![allow(dead_code, unused_variables, unused_imports)]
 
 pub use gouri_tauri_macros::{command, generate_handler};
@@ -14,6 +14,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use base64::Engine as _;
@@ -21,16 +22,37 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 // ============================================================
-// C-ABI Host Callbacks into Pure Go Gouri v0.3.0
+// C-ABI Host Callbacks into Pure Go Gouri v0.4.0
 // ============================================================
 
-pub type EmitCallback = extern "C" fn(target: *const c_char, event: *const c_char, payload: *const c_char);
+pub type EmitCallback =
+    extern "C" fn(target: *const c_char, event: *const c_char, payload: *const c_char);
 pub type HostCallback = extern "C" fn(op: *const c_char, payload: *const c_char) -> *mut c_char;
 pub type HostFreeCallback = extern "C" fn(ptr: *mut c_char);
 
 static EMIT_CB: RwLock<Option<EmitCallback>> = RwLock::new(None);
 static HOST_CB: RwLock<Option<HostCallback>> = RwLock::new(None);
 static HOST_FREE_CB: RwLock<Option<HostFreeCallback>> = RwLock::new(None);
+
+static NEXT_MAIN_TASK_ID: AtomicU64 = AtomicU64::new(1);
+static MAIN_TASKS: OnceLock<Mutex<HashMap<u64, Box<dyn FnOnce() + Send>>>> = OnceLock::new();
+
+fn main_tasks() -> &'static Mutex<HashMap<u64, Box<dyn FnOnce() + Send>>> {
+    MAIN_TASKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn execute_main_task(task_id: u64) -> bool {
+    let task = main_tasks()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&task_id));
+    if let Some(f) = task {
+        f();
+        true
+    } else {
+        false
+    }
+}
 
 pub fn set_emit_callback(cb: Option<EmitCallback>) {
     if let Ok(mut g) = EMIT_CB.write() {
@@ -45,6 +67,10 @@ pub fn set_host_callbacks(cb: Option<HostCallback>, free_cb: Option<HostFreeCall
     if let Ok(mut g) = HOST_FREE_CB.write() {
         *g = free_cb;
     }
+}
+
+pub fn has_host_callback() -> bool {
+    HOST_CB.read().ok().and_then(|g| *g).is_some()
 }
 
 pub fn emit_to_host(target: &str, event: &str, payload_json: &str) {
@@ -64,7 +90,7 @@ pub fn call_host(op: &str, payload: &Value) -> std::result::Result<Value, String
     let cb = HOST_CB.read().ok().and_then(|g| *g);
     let free_cb = HOST_FREE_CB.read().ok().and_then(|g| *g);
     let Some(cb) = cb else {
-        return Ok(Value::Null);
+        return Err(format!("host callback not registered for op {op:?}"));
     };
     let c_op = CString::new(op).map_err(|e| e.to_string())?;
     let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
@@ -73,7 +99,9 @@ pub fn call_host(op: &str, payload: &Value) -> std::result::Result<Value, String
     if raw_ptr.is_null() {
         return Ok(Value::Null);
     }
-    let text = unsafe { CStr::from_ptr(raw_ptr) }.to_string_lossy().into_owned();
+    let text = unsafe { CStr::from_ptr(raw_ptr) }
+        .to_string_lossy()
+        .into_owned();
     if let Some(free) = free_cb {
         free(raw_ptr);
     }
@@ -185,6 +213,8 @@ pub trait Runtime: Send + Sync + Clone + 'static {}
 pub struct Wry;
 impl Runtime for Wry {}
 
+pub const RESTART_EXIT_CODE: i32 = 42;
+
 // ============================================================
 // Geometry, Theme, Config, ActivationPolicy
 // ============================================================
@@ -214,6 +244,18 @@ impl<P> PhysicalSize<P> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct LogicalPosition<P> {
+    pub x: P,
+    pub y: P,
+}
+
+impl<P> LogicalPosition<P> {
+    pub const fn new(x: P, y: P) -> Self {
+        Self { x, y }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct LogicalSize<P> {
     pub width: P,
     pub height: P,
@@ -230,12 +272,28 @@ pub enum Position {
     #[default]
     PhysicalDefault,
     Physical(PhysicalPosition<i32>),
-    Logical(PhysicalPosition<f64>),
+    Logical(LogicalPosition<f64>),
+}
+
+impl Position {
+    pub fn to_physical<P: From<i32> + Copy>(&self, scale: f64) -> PhysicalPosition<f64> {
+        match *self {
+            Position::PhysicalDefault => PhysicalPosition::new(0.0, 0.0),
+            Position::Physical(p) => PhysicalPosition::new(p.x as f64, p.y as f64),
+            Position::Logical(p) => PhysicalPosition::new(p.x * scale, p.y * scale),
+        }
+    }
 }
 
 impl From<PhysicalPosition<i32>> for Position {
     fn from(p: PhysicalPosition<i32>) -> Self {
         Self::Physical(p)
+    }
+}
+
+impl From<LogicalPosition<f64>> for Position {
+    fn from(p: LogicalPosition<f64>) -> Self {
+        Self::Logical(p)
     }
 }
 
@@ -245,6 +303,16 @@ pub enum Size {
     PhysicalDefault,
     Physical(PhysicalSize<u32>),
     Logical(LogicalSize<f64>),
+}
+
+impl Size {
+    pub fn to_physical(&self, scale: f64) -> PhysicalSize<f64> {
+        match *self {
+            Size::PhysicalDefault => PhysicalSize::new(0.0, 0.0),
+            Size::Physical(s) => PhysicalSize::new(s.width as f64, s.height as f64),
+            Size::Logical(s) => PhysicalSize::new(s.width * scale, s.height * scale),
+        }
+    }
 }
 
 impl From<PhysicalSize<u32>> for Size {
@@ -284,6 +352,15 @@ pub enum WebviewUrl {
     External(url::Url),
 }
 
+impl WebviewUrl {
+    fn as_url_string(&self) -> String {
+        match self {
+            WebviewUrl::App(p) => p.to_string_lossy().to_string(),
+            WebviewUrl::External(u) => u.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Exit,
@@ -294,6 +371,7 @@ pub enum RunEvent {
 pub mod utils {
     pub mod config {
         #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
         pub struct WindowConfig {
             #[serde(default)]
             pub label: String,
@@ -303,8 +381,25 @@ pub mod utils {
             pub width: f64,
             #[serde(default)]
             pub height: f64,
+            #[serde(default)]
+            pub min_width: Option<f64>,
+            #[serde(default)]
+            pub min_height: Option<f64>,
+            #[serde(default)]
+            pub resizable: bool,
+            #[serde(default)]
+            pub visible: bool,
+            #[serde(default)]
+            pub center: bool,
+            #[serde(default)]
+            pub url: Option<String>,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AppWindowConfig {
+    pub windows: Vec<utils::config::WindowConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -312,6 +407,7 @@ pub struct AppConfig {
     pub identifier: String,
     pub product_name: Option<String>,
     pub version: Option<String>,
+    pub app: AppWindowConfig,
 }
 
 impl Default for AppConfig {
@@ -320,6 +416,20 @@ impl Default for AppConfig {
             identifier: "com.ccswitch.desktop".to_string(),
             product_name: Some("CC Switch".to_string()),
             version: Some("4.0.50".to_string()),
+            app: AppWindowConfig {
+                windows: vec![utils::config::WindowConfig {
+                    label: "main".to_string(),
+                    title: "CC Switch".to_string(),
+                    width: 1000.0,
+                    height: 650.0,
+                    min_width: Some(900.0),
+                    min_height: Some(600.0),
+                    resizable: true,
+                    visible: false,
+                    center: true,
+                    url: None,
+                }],
+            },
         }
     }
 }
@@ -363,6 +473,7 @@ struct AppInner {
     config: AppConfig,
     states: RwLock<HashMap<TypeId, StateEntry>>,
     listeners: Mutex<HashMap<String, Vec<Arc<dyn Fn(&str) + Send + Sync>>>>,
+    default_icon: OnceLock<Option<image::Image<'static>>>,
 }
 
 pub struct AppHandle<R: Runtime = Wry> {
@@ -394,6 +505,7 @@ impl AppHandle<Wry> {
                 config,
                 states: RwLock::new(HashMap::new()),
                 listeners: Mutex::new(HashMap::new()),
+                default_icon: OnceLock::new(),
             }),
             _marker: PhantomData,
         }
@@ -411,6 +523,16 @@ impl<R: Runtime> AppHandle<R> {
         }
     }
 
+    pub fn default_window_icon(&self) -> Option<&image::Image<'static>> {
+        self.inner
+            .default_icon
+            .get_or_init(|| {
+                const ICON_PNG: &[u8] = include_bytes!("../../../../src-tauri/icons/32x32.png");
+                image::Image::from_bytes(ICON_PNG).ok()
+            })
+            .as_ref()
+    }
+
     pub fn exit(&self, code: i32) {
         let _ = call_host("process_exit", &json!({ "code": code }));
     }
@@ -426,19 +548,46 @@ impl<R: Runtime> AppHandle<R> {
             ActivationPolicy::Accessory => "accessory",
             ActivationPolicy::Prohibited => "prohibited",
         };
-        let _ = call_host("set_activation_policy", &json!({ "policy": policy_str }));
+        call_host("set_activation_policy", &json!({ "policy": policy_str })).map_err(Error)?;
+        Ok(())
+    }
+
+    pub fn set_dock_visibility(&self, visible: bool) -> Result<()> {
+        if has_host_callback() {
+            call_host("set_dock_visibility", &json!({ "visible": visible })).map_err(Error)?;
+        }
         Ok(())
     }
 
     pub fn tray_by_id(&self, id: &str) -> Option<tray::TrayIcon<R>> {
         Some(tray::TrayIcon {
             id: id.to_string(),
-            _marker: PhantomData,
+            app: self.clone(),
         })
     }
 
     pub fn run_on_main_thread<F: FnOnce() + Send + 'static>(&self, f: F) -> Result<()> {
-        f();
+        if !has_host_callback() {
+            f();
+            return Ok(());
+        }
+        let task_id = NEXT_MAIN_TASK_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut map = main_tasks()
+                .lock()
+                .map_err(|_| Error("main task lock poisoned".to_string()))?;
+            map.insert(task_id, Box::new(f));
+        }
+        if let Err(err) = call_host("run_on_main_thread", &json!({ "taskId": task_id })) {
+            if let Ok(mut map) = main_tasks().lock() {
+                if let Some(unrun) = map.remove(&task_id) {
+                    drop(map);
+                    unrun();
+                    return Ok(());
+                }
+            }
+            return Err(Error(err));
+        }
         Ok(())
     }
 }
@@ -465,7 +614,6 @@ pub trait Manager<R: Runtime = Wry> {
         // SAFETY: Entry was created with Box::into_raw(Box::new(state)) of type T and never freed.
         let any_ref: &(dyn Any + Send + Sync) = unsafe { &*entry.ptr };
         let typed_ref: &T = any_ref.downcast_ref::<T>()?;
-        // Extend lifetime to &self via pointer cast (valid for lifetime of AppInner).
         let ptr_t: *const T = typed_ref;
         Some(State(unsafe { &*ptr_t }))
     }
@@ -476,6 +624,13 @@ pub trait Manager<R: Runtime = Wry> {
     }
 
     fn get_webview_window(&self, label: &str) -> Option<WebviewWindow<R>> {
+        if has_host_callback() {
+            match call_host("window_exists", &json!({ "label": label })) {
+                Ok(val) if val.as_bool() == Some(true) => {}
+                Ok(_) => return None,
+                Err(_) => return None,
+            }
+        }
         Some(WebviewWindow {
             label: label.to_string(),
             app: self.app_handle().clone(),
@@ -484,6 +639,24 @@ pub trait Manager<R: Runtime = Wry> {
 
     fn webview_windows(&self) -> HashMap<String, WebviewWindow<R>> {
         let mut m = HashMap::new();
+        if has_host_callback() {
+            if let Ok(val) = call_host("window_list", &json!({})) {
+                if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        if let Some(label) = item.as_str() {
+                            m.insert(
+                                label.to_string(),
+                                WebviewWindow {
+                                    label: label.to_string(),
+                                    app: self.app_handle().clone(),
+                                },
+                            );
+                        }
+                    }
+                    return m;
+                }
+            }
+        }
         m.insert(
             "main".to_string(),
             WebviewWindow {
@@ -507,7 +680,12 @@ impl<R: Runtime> Manager<R> for AppHandle<R> {
 
 pub trait Emitter<R: Runtime = Wry> {
     fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) -> Result<()>;
-    fn emit_to<S: Serialize + Clone>(&self, target: impl Into<String>, event: &str, payload: S) -> Result<()>;
+    fn emit_to<S: Serialize + Clone>(
+        &self,
+        target: impl Into<String>,
+        event: &str,
+        payload: S,
+    ) -> Result<()>;
 }
 
 impl<R: Runtime> Emitter<R> for AppHandle<R> {
@@ -517,7 +695,12 @@ impl<R: Runtime> Emitter<R> for AppHandle<R> {
         Ok(())
     }
 
-    fn emit_to<S: Serialize + Clone>(&self, target: impl Into<String>, event: &str, payload: S) -> Result<()> {
+    fn emit_to<S: Serialize + Clone>(
+        &self,
+        target: impl Into<String>,
+        event: &str,
+        payload: S,
+    ) -> Result<()> {
         let json_str = serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_string());
         emit_to_host(&target.into(), event, &json_str);
         Ok(())
@@ -536,11 +719,19 @@ impl Event {
 }
 
 pub trait Listener<R: Runtime = Wry> {
-    fn listen<F: Fn(Event) + Send + Sync + 'static>(&self, event: impl Into<String>, handler: F) -> u32;
+    fn listen<F: Fn(Event) + Send + Sync + 'static>(
+        &self,
+        event: impl Into<String>,
+        handler: F,
+    ) -> u32;
 }
 
 impl<R: Runtime> Listener<R> for AppHandle<R> {
-    fn listen<F: Fn(Event) + Send + Sync + 'static>(&self, event: impl Into<String>, handler: F) -> u32 {
+    fn listen<F: Fn(Event) + Send + Sync + 'static>(
+        &self,
+        event: impl Into<String>,
+        handler: F,
+    ) -> u32 {
         if let Ok(mut map) = self.inner.listeners.lock() {
             map.entry(event.into()).or_default().push(Arc::new(move |p| {
                 handler(Event {
@@ -553,7 +744,7 @@ impl<R: Runtime> Listener<R> for AppHandle<R> {
 }
 
 // ============================================================
-// Window & WebviewWindow (delegates to Pure Go Gouri v0.3.0)
+// Window & WebviewWindow (delegates to Pure Go Gouri v0.4.0)
 // ============================================================
 
 pub struct WebviewWindow<R: Runtime = Wry> {
@@ -585,7 +776,12 @@ impl<R: Runtime> Emitter<R> for WebviewWindow<R> {
         Ok(())
     }
 
-    fn emit_to<S: Serialize + Clone>(&self, target: impl Into<String>, event: &str, payload: S) -> Result<()> {
+    fn emit_to<S: Serialize + Clone>(
+        &self,
+        target: impl Into<String>,
+        event: &str,
+        payload: S,
+    ) -> Result<()> {
         let json_str = serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_string());
         emit_to_host(&target.into(), event, &json_str);
         Ok(())
@@ -604,41 +800,115 @@ impl<R: Runtime> WebviewWindow<R> {
         &self.label
     }
 
+    pub fn run_on_main_thread<F: FnOnce() + Send + 'static>(&self, f: F) -> Result<()> {
+        self.app.run_on_main_thread(f)
+    }
+
     pub fn show(&self) -> Result<()> {
-        emit_to_host("*", "__gouri_window_op", &json!({"op":"show","label":self.label}).to_string());
+        if has_host_callback() {
+            call_host("window_show", &json!({ "label": self.label })).map_err(Error)?;
+        } else {
+            emit_to_host(
+                "*",
+                "__gouri_window_op",
+                &json!({"op":"show","label":self.label}).to_string(),
+            );
+        }
         Ok(())
     }
 
     pub fn hide(&self) -> Result<()> {
-        emit_to_host("*", "__gouri_window_op", &json!({"op":"hide","label":self.label}).to_string());
+        if has_host_callback() {
+            call_host("window_hide", &json!({ "label": self.label })).map_err(Error)?;
+        } else {
+            emit_to_host(
+                "*",
+                "__gouri_window_op",
+                &json!({"op":"hide","label":self.label}).to_string(),
+            );
+        }
         Ok(())
     }
 
     pub fn close(&self) -> Result<()> {
-        emit_to_host("*", "__gouri_window_op", &json!({"op":"close","label":self.label}).to_string());
+        if has_host_callback() {
+            call_host("window_close", &json!({ "label": self.label })).map_err(Error)?;
+        } else {
+            emit_to_host(
+                "*",
+                "__gouri_window_op",
+                &json!({"op":"close","label":self.label}).to_string(),
+            );
+        }
         Ok(())
     }
 
     pub fn destroy(&self) -> Result<()> {
-        self.close()
+        if has_host_callback() {
+            call_host("window_destroy", &json!({ "label": self.label })).map_err(Error)?;
+        } else {
+            emit_to_host(
+                "*",
+                "__gouri_window_op",
+                &json!({"op":"destroy","label":self.label}).to_string(),
+            );
+        }
+        Ok(())
     }
 
     pub fn set_focus(&self) -> Result<()> {
-        emit_to_host("*", "__gouri_window_op", &json!({"op":"focus","label":self.label}).to_string());
+        if has_host_callback() {
+            call_host("window_set_focus", &json!({ "label": self.label })).map_err(Error)?;
+        } else {
+            emit_to_host(
+                "*",
+                "__gouri_window_op",
+                &json!({"op":"focus","label":self.label}).to_string(),
+            );
+        }
         Ok(())
     }
 
     pub fn unminimize(&self) -> Result<()> {
-        emit_to_host("*", "__gouri_window_op", &json!({"op":"unminimize","label":self.label}).to_string());
+        if has_host_callback() {
+            call_host("window_unminimize", &json!({ "label": self.label })).map_err(Error)?;
+        } else {
+            emit_to_host(
+                "*",
+                "__gouri_window_op",
+                &json!({"op":"unminimize","label":self.label}).to_string(),
+            );
+        }
         Ok(())
     }
 
     pub fn is_visible(&self) -> Result<bool> {
-        Ok(true)
+        let val = call_host("window_is_visible", &json!({ "label": self.label })).map_err(Error)?;
+        val.as_bool()
+            .ok_or_else(|| Error("window_is_visible returned non-bool".to_string()))
     }
 
     pub fn is_minimized(&self) -> Result<bool> {
-        Ok(false)
+        let val =
+            call_host("window_is_minimized", &json!({ "label": self.label })).map_err(Error)?;
+        val.as_bool()
+            .ok_or_else(|| Error("window_is_minimized returned non-bool".to_string()))
+    }
+
+    pub fn is_fullscreen(&self) -> Result<bool> {
+        let val =
+            call_host("window_is_fullscreen", &json!({ "label": self.label })).map_err(Error)?;
+        val.as_bool()
+            .ok_or_else(|| Error("window_is_fullscreen returned non-bool".to_string()))
+    }
+
+    pub fn set_fullscreen(&self, fullscreen: bool) -> Result<()> {
+        call_host(
+            "window_set_fullscreen",
+            &json!({ "label": self.label, "fullscreen": fullscreen }),
+        )
+        .map_err(Error)?;
+        Ok(())
     }
 
     pub fn set_theme(&self, theme: Option<Theme>) -> Result<()> {
@@ -647,41 +917,150 @@ impl<R: Runtime> WebviewWindow<R> {
             Some(Theme::Light) => "light",
             None => "system",
         };
-        emit_to_host("*", "__gouri_window_op", &json!({"op":"set_theme","label":self.label,"theme":t}).to_string());
+        if has_host_callback() {
+            call_host("window_set_theme", &json!({ "label": self.label, "theme": t }))
+                .map_err(Error)?;
+        } else {
+            emit_to_host(
+                "*",
+                "__gouri_window_op",
+                &json!({"op":"set_theme","label":self.label,"theme":t}).to_string(),
+            );
+        }
         Ok(())
     }
 
     pub fn set_decorations(&self, decorations: bool) -> Result<()> {
-        emit_to_host("*", "__gouri_window_op", &json!({"op":"set_decorations","label":self.label,"decorations":decorations}).to_string());
+        if has_host_callback() {
+            call_host(
+                "window_set_decorations",
+                &json!({ "label": self.label, "decorations": decorations }),
+            )
+            .map_err(Error)?;
+        } else {
+            emit_to_host(
+                "*",
+                "__gouri_window_op",
+                &json!({"op":"set_decorations","label":self.label,"decorations":decorations})
+                    .to_string(),
+            );
+        }
         Ok(())
     }
 
-    pub fn set_skip_taskbar(&self, _skip: bool) -> Result<()> {
+    pub fn set_skip_taskbar(&self, skip: bool) -> Result<()> {
+        if has_host_callback() {
+            call_host(
+                "window_set_skip_taskbar",
+                &json!({ "label": self.label, "skip": skip }),
+            )
+            .map_err(Error)?;
+        }
         Ok(())
     }
 
-    pub fn set_size(&self, _size: impl Into<Size>) -> Result<()> {
+    pub fn set_always_on_top(&self, always: bool) -> Result<()> {
+        call_host(
+            "window_set_always_on_top",
+            &json!({ "label": self.label, "alwaysOnTop": always }),
+        )
+        .map_err(Error)?;
         Ok(())
     }
 
-    pub fn set_position(&self, _pos: impl Into<Position>) -> Result<()> {
+    pub fn set_shadow(&self, _shadow: bool) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn set_size(&self, size: impl Into<Size>) -> Result<()> {
+        let sz = size.into();
+        let (width, height, logical) = match sz {
+            Size::Physical(s) => (s.width as f64, s.height as f64, false),
+            Size::Logical(s) => (s.width, s.height, true),
+            Size::PhysicalDefault => return Ok(()),
+        };
+        call_host(
+            "window_set_size",
+            &json!({
+                "label": self.label,
+                "width": width,
+                "height": height,
+                "logical": logical,
+            }),
+        )
+        .map_err(Error)?;
+        Ok(())
+    }
+
+    pub fn set_position(&self, pos: impl Into<Position>) -> Result<()> {
+        let p = pos.into();
+        let (x, y, logical) = match p {
+            Position::Physical(pt) => (pt.x as f64, pt.y as f64, false),
+            Position::Logical(pt) => (pt.x, pt.y, true),
+            Position::PhysicalDefault => return Ok(()),
+        };
+        call_host(
+            "window_set_position",
+            &json!({
+                "label": self.label,
+                "x": x,
+                "y": y,
+                "logical": logical,
+            }),
+        )
+        .map_err(Error)?;
         Ok(())
     }
 
     pub fn scale_factor(&self) -> Result<f64> {
-        Ok(2.0)
+        let val =
+            call_host("window_scale_factor", &json!({ "label": self.label })).map_err(Error)?;
+        val.as_f64()
+            .filter(|&v| v > 0.0)
+            .ok_or_else(|| Error("window_scale_factor returned invalid number".to_string()))
     }
 
     pub fn outer_size(&self) -> Result<PhysicalSize<u32>> {
-        Ok(PhysicalSize::new(2000, 1300))
+        let val = call_host("window_outer_size", &json!({ "label": self.label })).map_err(Error)?;
+        let w = val
+            .get("width")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| Error("window_outer_size missing width".to_string()))?;
+        let h = val
+            .get("height")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| Error("window_outer_size missing height".to_string()))?;
+        Ok(PhysicalSize::new(w.round().max(0.0) as u32, h.round().max(0.0) as u32))
     }
 
     pub fn outer_position(&self) -> Result<PhysicalPosition<i32>> {
-        Ok(PhysicalPosition::new(100, 100))
+        let val =
+            call_host("window_outer_position", &json!({ "label": self.label })).map_err(Error)?;
+        let x = val
+            .get("x")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| Error("window_outer_position missing x".to_string()))?;
+        let y = val
+            .get("y")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| Error("window_outer_position missing y".to_string()))?;
+        Ok(PhysicalPosition::new(x.round() as i32, y.round() as i32))
     }
 
     pub fn set_title(&self, title: &str) -> Result<()> {
-        emit_to_host("*", "__gouri_window_op", &json!({"op":"set_title","label":self.label,"title":title}).to_string());
+        if has_host_callback() {
+            call_host(
+                "window_set_title",
+                &json!({ "label": self.label, "title": title }),
+            )
+            .map_err(Error)?;
+        } else {
+            emit_to_host(
+                "*",
+                "__gouri_window_op",
+                &json!({"op":"set_title","label":self.label,"title":title}).to_string(),
+            );
+        }
         Ok(())
     }
 }
@@ -689,41 +1068,175 @@ impl<R: Runtime> WebviewWindow<R> {
 pub struct WebviewWindowBuilder<'a, R: Runtime = Wry> {
     app: &'a AppHandle<R>,
     label: String,
+    url: String,
+    title: String,
+    width: f64,
+    height: f64,
+    min_width: f64,
+    min_height: f64,
+    visible: bool,
+    resizable: bool,
+    decorations: bool,
+    transparent: bool,
+    always_on_top: bool,
+    skip_taskbar: bool,
+    shadow: bool,
+    maximizable: bool,
+    minimizable: bool,
+    focused: bool,
+    vibrancy: String,
 }
 
 impl<'a, R: Runtime> WebviewWindowBuilder<'a, R> {
-    pub fn new(app: &'a AppHandle<R>, label: impl Into<String>, _url: WebviewUrl) -> Self {
+    pub fn new(app: &'a AppHandle<R>, label: impl Into<String>, url: WebviewUrl) -> Self {
         Self {
             app,
             label: label.into(),
+            url: url.as_url_string(),
+            title: "CC Switch".to_string(),
+            width: 1000.0,
+            height: 650.0,
+            min_width: 0.0,
+            min_height: 0.0,
+            visible: true,
+            resizable: true,
+            decorations: true,
+            transparent: false,
+            always_on_top: false,
+            skip_taskbar: false,
+            shadow: true,
+            maximizable: true,
+            minimizable: true,
+            focused: true,
+            vibrancy: String::new(),
         }
     }
 
-    pub fn from_config(app: &'a AppHandle<R>, cfg: &utils::config::WindowConfig) -> Result<Self> {
+    pub fn from_config(
+        app: &'a AppHandle<R>,
+        cfg: &utils::config::WindowConfig,
+    ) -> Result<Self> {
+        let label = if cfg.label.is_empty() {
+            "main".to_string()
+        } else {
+            cfg.label.clone()
+        };
         Ok(Self {
             app,
-            label: if cfg.label.is_empty() { "main".to_string() } else { cfg.label.clone() },
+            label,
+            url: cfg.url.clone().unwrap_or_default(),
+            title: cfg.title.clone(),
+            width: if cfg.width > 0.0 { cfg.width } else { 1000.0 },
+            height: if cfg.height > 0.0 { cfg.height } else { 650.0 },
+            min_width: cfg.min_width.unwrap_or(0.0),
+            min_height: cfg.min_height.unwrap_or(0.0),
+            visible: cfg.visible,
+            resizable: cfg.resizable,
+            decorations: true,
+            transparent: false,
+            always_on_top: false,
+            skip_taskbar: false,
+            shadow: true,
+            maximizable: true,
+            minimizable: true,
+            focused: true,
+            vibrancy: String::new(),
         })
     }
 
-    pub fn title(self, _t: impl Into<String>) -> Self { self }
-    pub fn inner_size(self, _w: f64, _h: f64) -> Self { self }
-    pub fn min_inner_size(self, _w: f64, _h: f64) -> Self { self }
-    pub fn visible(self, _v: bool) -> Self { self }
-    pub fn resizable(self, _r: bool) -> Self { self }
-    pub fn decorations(self, _d: bool) -> Self { self }
-    pub fn transparent(self, _t: bool) -> Self { self }
-    pub fn always_on_top(self, _a: bool) -> Self { self }
-    pub fn skip_taskbar(self, _s: bool) -> Self { self }
-    pub fn shadow(self, _s: bool) -> Self { self }
-    pub fn focused(self, _f: bool) -> Self { self }
+    pub fn title(mut self, t: impl Into<String>) -> Self {
+        self.title = t.into();
+        self
+    }
+    pub fn inner_size(mut self, w: f64, h: f64) -> Self {
+        self.width = w;
+        self.height = h;
+        self
+    }
+    pub fn min_inner_size(mut self, w: f64, h: f64) -> Self {
+        self.min_width = w;
+        self.min_height = h;
+        self
+    }
+    pub fn visible(mut self, v: bool) -> Self {
+        self.visible = v;
+        self
+    }
+    pub fn resizable(mut self, r: bool) -> Self {
+        self.resizable = r;
+        self
+    }
+    pub fn maximizable(mut self, m: bool) -> Self {
+        self.maximizable = m;
+        self
+    }
+    pub fn minimizable(mut self, m: bool) -> Self {
+        self.minimizable = m;
+        self
+    }
+    pub fn decorations(mut self, d: bool) -> Self {
+        self.decorations = d;
+        self
+    }
+    pub fn transparent(mut self, t: bool) -> Self {
+        self.transparent = t;
+        self
+    }
+    pub fn always_on_top(mut self, a: bool) -> Self {
+        self.always_on_top = a;
+        self
+    }
+    pub fn skip_taskbar(mut self, s: bool) -> Self {
+        self.skip_taskbar = s;
+        self
+    }
+    pub fn shadow(mut self, s: bool) -> Self {
+        self.shadow = s;
+        self
+    }
+    pub fn focused(mut self, f: bool) -> Self {
+        self.focused = f;
+        self
+    }
+    pub fn vibrancy(mut self, v: impl Into<String>) -> Self {
+        self.vibrancy = v.into();
+        self
+    }
+    pub fn visible_on_all_workspaces(self, _v: bool) -> Self {
+        self
+    }
     pub fn build(self) -> Result<WebviewWindow<R>> {
+        if has_host_callback() {
+            call_host(
+                "window_create",
+                &json!({
+                    "label": self.label,
+                    "url": self.url,
+                    "title": self.title,
+                    "width": self.width.round() as i32,
+                    "height": self.height.round() as i32,
+                    "minWidth": self.min_width.round() as i32,
+                    "minHeight": self.min_height.round() as i32,
+                    "visible": self.visible,
+                    "resizable": self.resizable,
+                    "decorations": self.decorations,
+                    "transparent": self.transparent,
+                    "alwaysOnTop": self.always_on_top,
+                    "skipTaskbar": self.skip_taskbar,
+                    "shadow": self.shadow,
+                    "maximizable": self.maximizable,
+                    "minimizable": self.minimizable,
+                    "vibrancy": self.vibrancy,
+                }),
+            )
+            .map_err(Error)?;
+        }
         Ok(WebviewWindow::new(self.label, self.app.clone()))
     }
 }
 
 // ============================================================
-// PathResolver (strictly honors $HOME for privacy isolation)
+// PathResolver (cross-OS + strictly honors $HOME for privacy isolation)
 // ============================================================
 
 pub struct PathResolver {
@@ -737,6 +1250,12 @@ impl PathResolver {
                 return PathBuf::from(h);
             }
         }
+        #[cfg(target_os = "windows")]
+        if let Some(h) = std::env::var_os("USERPROFILE") {
+            if !h.is_empty() {
+                return PathBuf::from(h);
+            }
+        }
         dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
     }
 
@@ -744,28 +1263,89 @@ impl PathResolver {
         Ok(Self::home())
     }
 
-    pub fn app_config_dir(&self) -> Result<PathBuf> {
-        Ok(Self::home().join("Library/Application Support").join(&self.identifier))
-    }
-
-    pub fn app_data_dir(&self) -> Result<PathBuf> {
-        self.app_config_dir()
-    }
-
-    pub fn app_cache_dir(&self) -> Result<PathBuf> {
-        Ok(Self::home().join("Library/Caches").join(&self.identifier))
-    }
-
-    pub fn app_log_dir(&self) -> Result<PathBuf> {
-        Ok(Self::home().join("Library/Logs").join(&self.identifier))
-    }
-
     pub fn data_dir(&self) -> Result<PathBuf> {
-        Ok(Self::home().join("Library/Application Support"))
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self::home().join("Library/Application Support"))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Ok(std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(dirs::config_dir)
+                .unwrap_or_else(|| Self::home().join("AppData/Roaming")))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Self::home().join(".local/share")))
+        }
     }
 
     pub fn config_dir(&self) -> Result<PathBuf> {
-        Ok(Self::home().join("Library/Application Support"))
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self::home().join("Library/Application Support"))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.data_dir()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Self::home().join(".config")))
+        }
+    }
+
+    pub fn cache_dir(&self) -> Result<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self::home().join("Library/Caches"))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Ok(std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(dirs::cache_dir)
+                .unwrap_or_else(|| Self::home().join("AppData/Local")))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Self::home().join(".cache")))
+        }
+    }
+
+    pub fn app_config_dir(&self) -> Result<PathBuf> {
+        Ok(self.config_dir()?.join(&self.identifier))
+    }
+
+    pub fn app_data_dir(&self) -> Result<PathBuf> {
+        Ok(self.data_dir()?.join(&self.identifier))
+    }
+
+    pub fn app_cache_dir(&self) -> Result<PathBuf> {
+        Ok(self.cache_dir()?.join(&self.identifier))
+    }
+
+    pub fn app_log_dir(&self) -> Result<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self::home().join("Library/Logs").join(&self.identifier))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(self.app_data_dir()?.join("logs"))
+        }
     }
 }
 
@@ -835,6 +1415,7 @@ pub mod ipc {
 
     pub struct Channel<T = InvokeResponseBody> {
         id: u64,
+        window_label: String,
         app: Option<AppHandle<Wry>>,
         on_event: Option<Arc<dyn Fn(InvokeResponseBody) -> Result<()> + Send + Sync>>,
         _marker: PhantomData<fn(T)>,
@@ -844,6 +1425,7 @@ pub mod ipc {
         fn clone(&self) -> Self {
             Self {
                 id: self.id,
+                window_label: self.window_label.clone(),
                 app: self.app.clone(),
                 on_event: self.on_event.clone(),
                 _marker: PhantomData,
@@ -858,6 +1440,7 @@ pub mod ipc {
         {
             Self {
                 id: 0,
+                window_label: "main".to_string(),
                 app: None,
                 on_event: Some(Arc::new(on_event)),
                 _marker: PhantomData,
@@ -865,8 +1448,22 @@ pub mod ipc {
         }
 
         pub fn from_id(id: u64, app: AppHandle<Wry>) -> Self {
+            Self::from_id_with_window(id, app, "main")
+        }
+
+        pub fn from_id_with_window(
+            id: u64,
+            app: AppHandle<Wry>,
+            window_label: impl Into<String>,
+        ) -> Self {
+            let label = window_label.into();
             Self {
                 id,
+                window_label: if label.trim().is_empty() {
+                    "main".to_string()
+                } else {
+                    label
+                },
                 app: Some(app),
                 on_event: None,
                 _marker: PhantomData,
@@ -875,6 +1472,10 @@ pub mod ipc {
 
         pub fn id(&self) -> u64 {
             self.id
+        }
+
+        pub fn window_label(&self) -> &str {
+            &self.window_label
         }
     }
 
@@ -885,9 +1486,10 @@ pub mod ipc {
             }
             let val = internal::body_to_value(&data)?;
             emit_to_host(
-                "*",
+                &self.window_label,
                 "__gouri_channel",
-                &json!({ "id": self.id, "data": val }).to_string(),
+                &json!({ "id": self.id, "windowLabel": self.window_label, "data": val })
+                    .to_string(),
             );
             Ok(())
         }
@@ -900,9 +1502,10 @@ pub mod ipc {
                 return cb(InvokeResponseBody::Json(val.to_string()));
             }
             emit_to_host(
-                "*",
+                &self.window_label,
                 "__gouri_channel",
-                &json!({ "id": self.id, "data": val }).to_string(),
+                &json!({ "id": self.id, "windowLabel": self.window_label, "data": val })
+                    .to_string(),
             );
             Ok(())
         }
@@ -910,10 +1513,12 @@ pub mod ipc {
 }
 
 // ============================================================
-// Minimal Image / Menu / Tray Shim Types (UI handled by Go Gouri)
+// Image / Menu / Tray Shim Types (serialized to Go Gouri v0.4.0)
 // ============================================================
 
 pub mod image {
+    use std::io::Cursor;
+
     #[derive(Debug, Clone)]
     pub struct Image<'a> {
         pub rgba: std::borrow::Cow<'a, [u8]>,
@@ -938,56 +1543,364 @@ pub mod image {
             }
         }
 
-        pub fn from_bytes(_bytes: &[u8]) -> super::Result<Image<'static>> {
-            Ok(Image::new_owned(Vec::new(), 0, 0))
+        pub fn width(&self) -> u32 {
+            self.width
+        }
+
+        pub fn height(&self) -> u32 {
+            self.height
+        }
+
+        pub fn rgba(&self) -> &[u8] {
+            self.rgba.as_ref()
+        }
+
+        pub fn to_owned(&self) -> Image<'static> {
+            Image {
+                rgba: std::borrow::Cow::Owned(self.rgba.as_ref().to_vec()),
+                width: self.width,
+                height: self.height,
+            }
+        }
+
+        pub fn from_bytes(bytes: &[u8]) -> super::Result<Image<'static>> {
+            let decoder = png::Decoder::new(Cursor::new(bytes));
+            let mut reader = decoder
+                .read_info()
+                .map_err(|e| super::Error(format!("decode png info: {e}")))?;
+            let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
+            let info = reader
+                .next_frame(&mut buf)
+                .map_err(|e| super::Error(format!("decode png frame: {e}")))?;
+            let raw = &buf[..info.buffer_size()];
+            let rgba = match info.color_type {
+                png::ColorType::Rgba => raw.to_vec(),
+                png::ColorType::Rgb => {
+                    let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                    for px in raw.chunks_exact(3) {
+                        out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                    }
+                    out
+                }
+                png::ColorType::GrayscaleAlpha => {
+                    let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                    for px in raw.chunks_exact(2) {
+                        out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                    }
+                    out
+                }
+                png::ColorType::Grayscale => {
+                    let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                    for &g in raw {
+                        out.extend_from_slice(&[g, g, g, 255]);
+                    }
+                    out
+                }
+                _ => raw.to_vec(),
+            };
+            Ok(Image::new_owned(rgba, info.width, info.height))
+        }
+
+        pub(crate) fn encode_png(&self) -> super::Result<Vec<u8>> {
+            if self.width == 0 || self.height == 0 {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder
+                    .write_header()
+                    .map_err(|e| super::Error(format!("encode png header: {e}")))?;
+                writer
+                    .write_image_data(self.rgba.as_ref())
+                    .map_err(|e| super::Error(format!("encode png data: {e}")))?;
+            }
+            Ok(out)
         }
     }
 }
 
 pub mod menu {
-    use super::{Result, Runtime, Wry};
+    use super::{emit_to_host, AppHandle, Result, Runtime, Wry};
+    use serde::Serialize;
+    use serde_json::json;
     use std::marker::PhantomData;
+    use std::sync::{Arc, Mutex};
 
-    #[derive(Debug, Clone, Default)]
+    #[derive(Debug, Clone, Default, Serialize)]
     pub struct MenuId(pub String);
 
-    pub trait ContextMenu {}
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(tag = "kind", rename_all = "camelCase")]
+    pub enum SerializedMenuItem {
+        Separator,
+        Item {
+            id: String,
+            text: String,
+            enabled: bool,
+        },
+        Check {
+            id: String,
+            text: String,
+            enabled: bool,
+            checked: bool,
+        },
+        Submenu {
+            id: String,
+            text: String,
+            items: Vec<SerializedMenuItem>,
+        },
+    }
+
+    pub trait ContextMenu {
+        fn serialized_items(&self) -> Vec<SerializedMenuItem>;
+    }
 
     #[derive(Debug, Clone)]
-    pub struct Menu<R: Runtime = Wry>(PhantomData<R>);
-    impl<R: Runtime> ContextMenu for Menu<R> {}
+    pub struct Menu<R: Runtime = Wry> {
+        pub(crate) items: Vec<SerializedMenuItem>,
+        _marker: PhantomData<R>,
+    }
 
-    impl<R: Runtime> Menu<R> {
-        pub fn new(_app: &super::AppHandle<R>) -> Result<Self> {
-            Ok(Self(PhantomData))
-        }
-        pub fn with_items(_app: &super::AppHandle<R>, _items: &[&dyn IsMenuItem<R>]) -> Result<Self> {
-            Ok(Self(PhantomData))
+    impl<R: Runtime> ContextMenu for Menu<R> {
+        fn serialized_items(&self) -> Vec<SerializedMenuItem> {
+            self.items.clone()
         }
     }
 
-    pub trait IsMenuItem<R: Runtime = Wry> {}
+    impl<R: Runtime> Menu<R> {
+        pub fn new(_app: &AppHandle<R>) -> Result<Self> {
+            Ok(Self {
+                items: Vec::new(),
+                _marker: PhantomData,
+            })
+        }
+
+        pub fn with_items(_app: &AppHandle<R>, items: &[&dyn IsMenuItem<R>]) -> Result<Self> {
+            Ok(Self {
+                items: items.iter().map(|i| i.to_serialized()).collect(),
+                _marker: PhantomData,
+            })
+        }
+    }
+
+    pub trait IsMenuItem<R: Runtime = Wry> {
+        fn to_serialized(&self) -> SerializedMenuItem;
+    }
 
     #[derive(Debug, Clone)]
-    pub struct MenuItem<R: Runtime = Wry>(PhantomData<R>);
-    impl<R: Runtime> IsMenuItem<R> for MenuItem<R> {}
+    pub struct MenuItem<R: Runtime = Wry> {
+        id: String,
+        text: String,
+        enabled: bool,
+        _marker: PhantomData<R>,
+    }
+
+    impl<R: Runtime> MenuItem<R> {
+        pub fn with_id<S: AsRef<str>>(
+            _app: &AppHandle<R>,
+            id: &str,
+            text: S,
+            enabled: bool,
+            _accelerator: Option<&str>,
+        ) -> Result<Self> {
+            Ok(Self {
+                id: id.to_string(),
+                text: text.as_ref().to_string(),
+                enabled,
+                _marker: PhantomData,
+            })
+        }
+    }
+
+    impl<R: Runtime> IsMenuItem<R> for MenuItem<R> {
+        fn to_serialized(&self) -> SerializedMenuItem {
+            SerializedMenuItem::Item {
+                id: self.id.clone(),
+                text: self.text.clone(),
+                enabled: self.enabled,
+            }
+        }
+    }
 
     #[derive(Debug, Clone)]
-    pub struct CheckMenuItem<R: Runtime = Wry>(PhantomData<R>);
-    impl<R: Runtime> IsMenuItem<R> for CheckMenuItem<R> {}
+    pub struct CheckMenuItem<R: Runtime = Wry> {
+        id: String,
+        text: String,
+        enabled: bool,
+        checked: bool,
+        _marker: PhantomData<R>,
+    }
+
+    impl<R: Runtime> CheckMenuItem<R> {
+        pub fn with_id<S: AsRef<str>>(
+            _app: &AppHandle<R>,
+            id: &str,
+            text: S,
+            enabled: bool,
+            checked: bool,
+            _accelerator: Option<&str>,
+        ) -> Result<Self> {
+            Ok(Self {
+                id: id.to_string(),
+                text: text.as_ref().to_string(),
+                enabled,
+                checked,
+                _marker: PhantomData,
+            })
+        }
+    }
+
+    impl<R: Runtime> IsMenuItem<R> for CheckMenuItem<R> {
+        fn to_serialized(&self) -> SerializedMenuItem {
+            SerializedMenuItem::Check {
+                id: self.id.clone(),
+                text: self.text.clone(),
+                enabled: self.enabled,
+                checked: self.checked,
+            }
+        }
+    }
 
     #[derive(Debug, Clone)]
     pub struct PredefinedMenuItem<R: Runtime = Wry>(PhantomData<R>);
-    impl<R: Runtime> IsMenuItem<R> for PredefinedMenuItem<R> {}
+
+    impl<R: Runtime> IsMenuItem<R> for PredefinedMenuItem<R> {
+        fn to_serialized(&self) -> SerializedMenuItem {
+            SerializedMenuItem::Separator
+        }
+    }
 
     #[derive(Debug, Clone)]
-    pub struct Submenu<R: Runtime = Wry>(PhantomData<R>);
-    impl<R: Runtime> IsMenuItem<R> for Submenu<R> {}
+    pub struct Submenu<R: Runtime = Wry> {
+        id: String,
+        text: Arc<Mutex<String>>,
+        items: Vec<SerializedMenuItem>,
+        _marker: PhantomData<R>,
+    }
+
+    impl<R: Runtime> Submenu<R> {
+        pub fn set_text<S: AsRef<str>>(&self, text: S) -> Result<()> {
+            let next = text.as_ref().to_string();
+            if let Ok(mut g) = self.text.lock() {
+                *g = next.clone();
+            }
+            emit_to_host(
+                "*",
+                "__gouri_tray_submenu_text",
+                &json!({ "id": self.id, "text": next }).to_string(),
+            );
+            Ok(())
+        }
+    }
+
+    impl<R: Runtime> IsMenuItem<R> for Submenu<R> {
+        fn to_serialized(&self) -> SerializedMenuItem {
+            let txt = self.text.lock().map(|g| g.clone()).unwrap_or_default();
+            SerializedMenuItem::Submenu {
+                id: self.id.clone(),
+                text: txt,
+                items: self.items.clone(),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub enum MenuItemKind<R: Runtime = Wry> {
+        MenuItem(MenuItem<R>),
+        Check(CheckMenuItem<R>),
+        Submenu(Submenu<R>),
+        Predefined(PredefinedMenuItem<R>),
+    }
+
+    impl<R: Runtime> IsMenuItem<R> for MenuItemKind<R> {
+        fn to_serialized(&self) -> SerializedMenuItem {
+            match self {
+                MenuItemKind::MenuItem(i) => i.to_serialized(),
+                MenuItemKind::Check(i) => i.to_serialized(),
+                MenuItemKind::Submenu(i) => i.to_serialized(),
+                MenuItemKind::Predefined(i) => i.to_serialized(),
+            }
+        }
+    }
+
+    pub struct MenuBuilder<'a, R: Runtime = Wry> {
+        _app: &'a AppHandle<R>,
+        items: Vec<SerializedMenuItem>,
+    }
+
+    impl<'a, R: Runtime> MenuBuilder<'a, R> {
+        pub fn new(app: &'a AppHandle<R>) -> Self {
+            Self {
+                _app: app,
+                items: Vec::new(),
+            }
+        }
+
+        pub fn item(mut self, item: &dyn IsMenuItem<R>) -> Self {
+            self.items.push(item.to_serialized());
+            self
+        }
+
+        pub fn separator(mut self) -> Self {
+            self.items.push(SerializedMenuItem::Separator);
+            self
+        }
+
+        pub fn build(self) -> Result<Menu<R>> {
+            Ok(Menu {
+                items: self.items,
+                _marker: PhantomData,
+            })
+        }
+    }
+
+    pub struct SubmenuBuilder<'a, R: Runtime = Wry> {
+        _app: &'a AppHandle<R>,
+        id: String,
+        text: String,
+        items: Vec<SerializedMenuItem>,
+    }
+
+    impl<'a, R: Runtime> SubmenuBuilder<'a, R> {
+        pub fn with_id<S: AsRef<str>>(app: &'a AppHandle<R>, id: &str, text: S) -> Self {
+            Self {
+                _app: app,
+                id: id.to_string(),
+                text: text.as_ref().to_string(),
+                items: Vec::new(),
+            }
+        }
+
+        pub fn item(mut self, item: &dyn IsMenuItem<R>) -> Self {
+            self.items.push(item.to_serialized());
+            self
+        }
+
+        pub fn separator(mut self) -> Self {
+            self.items.push(SerializedMenuItem::Separator);
+            self
+        }
+
+        pub fn build(self) -> Result<Submenu<R>> {
+            Ok(Submenu {
+                id: self.id,
+                text: Arc::new(Mutex::new(self.text)),
+                items: self.items,
+                _marker: PhantomData,
+            })
+        }
+    }
 }
 
 pub mod tray {
-    use super::{image::Image, menu::ContextMenu, Result, Runtime, Wry};
-    use std::marker::PhantomData;
+    use super::{
+        emit_to_host, image::Image, menu::ContextMenu, AppHandle, Rect, Result, Runtime, Wry,
+    };
+    use base64::Engine as _;
+    use serde_json::json;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum MouseButton {
@@ -1007,6 +1920,10 @@ pub mod tray {
         Click {
             button: MouseButton,
             button_state: MouseButtonState,
+            rect: Rect,
+        },
+        Enter {
+            rect: Rect,
         },
         Other,
     }
@@ -1014,20 +1931,64 @@ pub mod tray {
     #[derive(Debug, Clone)]
     pub struct TrayIcon<R: Runtime = Wry> {
         pub id: String,
-        pub _marker: PhantomData<R>,
+        pub app: AppHandle<R>,
     }
 
     impl<R: Runtime> TrayIcon<R> {
-        pub fn set_menu<M: ContextMenu>(&self, _menu: Option<M>) -> Result<()> {
+        pub fn app_handle(&self) -> &AppHandle<R> {
+            &self.app
+        }
+
+        pub fn set_menu<M: ContextMenu>(&self, menu: Option<M>) -> Result<()> {
+            let items = menu.map(|m| m.serialized_items());
+            let payload = json!({
+                "id": self.id,
+                "items": items,
+            });
+            emit_to_host("*", "__gouri_tray_menu", &payload.to_string());
             Ok(())
         }
-        pub fn set_icon(&self, _icon: Option<Image<'_>>) -> Result<()> {
+
+        pub fn set_icon(&self, icon: Option<Image<'_>>) -> Result<()> {
+            let b64 = match icon {
+                Some(img) => {
+                    let png = img.encode_png()?;
+                    Some(base64::engine::general_purpose::STANDARD.encode(png))
+                }
+                None => None,
+            };
+            emit_to_host(
+                "*",
+                "__gouri_tray_icon",
+                &json!({ "id": self.id, "pngBase64": b64 }).to_string(),
+            );
             Ok(())
         }
-        pub fn set_tooltip(&self, _tooltip: Option<&str>) -> Result<()> {
+
+        pub fn set_icon_as_template(&self, template: bool) -> Result<()> {
+            emit_to_host(
+                "*",
+                "__gouri_tray_template",
+                &json!({ "id": self.id, "template": template }).to_string(),
+            );
             Ok(())
         }
-        pub fn set_show_menu_on_left_click(&self, _enable: bool) -> Result<()> {
+
+        pub fn set_tooltip(&self, tooltip: Option<&str>) -> Result<()> {
+            emit_to_host(
+                "*",
+                "__gouri_tray_tooltip",
+                &json!({ "id": self.id, "tooltip": tooltip }).to_string(),
+            );
+            Ok(())
+        }
+
+        pub fn set_show_menu_on_left_click(&self, enable: bool) -> Result<()> {
+            emit_to_host(
+                "*",
+                "__gouri_tray_left_click",
+                &json!({ "id": self.id, "enable": enable }).to_string(),
+            );
             Ok(())
         }
     }
@@ -1037,7 +1998,8 @@ pub mod tray {
 // Command Registry & Internal Macro Helpers
 // ============================================================
 
-pub type BoxFutureResult = Pin<Box<dyn Future<Output = std::result::Result<Value, String>> + Send>>;
+pub type BoxFutureResult =
+    Pin<Box<dyn Future<Output = std::result::Result<Value, String>> + Send>>;
 pub type DispatchFn = fn(AppHandle<Wry>, Window<Wry>, &str, Value) -> Option<BoxFutureResult>;
 
 pub struct CommandRegistry {

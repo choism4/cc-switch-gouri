@@ -3,24 +3,50 @@ use tauri::{AppHandle, Runtime};
 
 #[derive(Debug, Clone)]
 pub struct Update {
+    pub rid: u64,
     pub version: String,
     pub body: Option<String>,
     pub raw_json: serde_json::Value,
 }
 
 impl Update {
-    pub async fn download<C, D>(&self, _on_chunk: C, on_finish: D) -> Result<Vec<u8>, String>
+    pub async fn download<C, D>(&self, mut on_chunk: C, on_finish: D) -> Result<Vec<u8>, String>
     where
         C: FnMut(usize, Option<u64>),
         D: FnOnce(),
     {
-        let _ = tauri::call_host("updater_download", &json!({ "version": self.version }))?;
+        if self.rid == 0 {
+            return Err("updater download requires positive rid from check()".to_string());
+        }
+        let val = tauri::call_host(
+            "updater_download",
+            &json!({ "rid": self.rid, "version": self.version }),
+        )?;
+        let path = val
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let bytes = match path {
+            Some(p) => std::fs::read(&p).map_err(|e| format!("read downloaded update {p}: {e}"))?,
+            None => Vec::new(),
+        };
+        if !bytes.is_empty() {
+            on_chunk(bytes.len(), Some(bytes.len() as u64));
+        }
         on_finish();
-        Ok(Vec::new())
+        Ok(bytes)
     }
 
     pub fn install(&self, _bytes: Vec<u8>) -> Result<(), String> {
-        tauri::call_host("updater_install", &json!({ "version": self.version })).map(|_| ())
+        if self.rid == 0 {
+            return Err("updater install requires positive rid from check()".to_string());
+        }
+        tauri::call_host(
+            "updater_install",
+            &json!({ "rid": self.rid, "version": self.version }),
+        )
+        .map(|_| ())
     }
 
     pub async fn download_and_install<C, D>(&self, on_chunk: C, on_finish: D) -> Result<(), String>
@@ -41,16 +67,25 @@ impl Updater {
         if val.is_null() {
             return Ok(None);
         }
+        let available = val
+            .get("available")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if !available {
+            return Ok(None);
+        }
+        let rid = val.get("rid").and_then(|v| v.as_u64()).unwrap_or(0);
         let version = val
             .get("version")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        if version.is_empty() {
+        if version.is_empty() || rid == 0 {
             return Ok(None);
         }
         let body = val.get("body").and_then(|v| v.as_str()).map(|s| s.to_string());
         Ok(Some(Update {
+            rid,
             version,
             body,
             raw_json: val,

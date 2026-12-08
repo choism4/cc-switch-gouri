@@ -24,6 +24,7 @@ const gouriAliases = isGouri
       { find: "@tauri-apps/plugin-clipboard-manager", replacement: path.join(tauriCompatRoot, "plugin-clipboard.js") },
       { find: "@tauri-apps/plugin-clipboard", replacement: path.join(tauriCompatRoot, "plugin-clipboard.js") },
       { find: "@tauri-apps/plugin-shell", replacement: path.join(tauriCompatRoot, "plugin-shell.js") },
+      { find: "@tauri-apps/plugin-opener", replacement: path.join(tauriCompatRoot, "plugin-opener.js") },
       { find: "@tauri-apps/plugin-process", replacement: path.join(tauriCompatRoot, "plugin-process.js") },
       { find: "@tauri-apps/plugin-updater", replacement: path.join(tauriCompatRoot, "plugin-updater.js") },
       { find: "@tauri-apps/plugin-notification", replacement: path.join(tauriCompatRoot, "plugin-notification.js") },

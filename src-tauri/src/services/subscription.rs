@@ -1377,42 +1377,74 @@ fn parse_gemini_file_json(content: &str) -> GeminiCredentials {
 
 // ── Gemini Token 刷新 ──────────────────────────────────────
 
-/// Gemini OAuth Client 凭据（公开值，来自 Gemini CLI 源码 google-gemini/gemini-cli; read via env to avoid literal secret strings in git）
-const GEMINI_OAUTH_CLIENT_ID: &str = match option_env!("GEMINI_OAUTH_CLIENT_ID") {
-    Some(v) => v,
-    None => "",
-};
-const GEMINI_OAUTH_CLIENT_SECRET: &str = match option_env!("GEMINI_OAUTH_CLIENT_SECRET") {
-    Some(v) => v,
-    None => "",
-};
+/// Resolve Gemini OAuth client credentials from compile-time `option_env!` or runtime `std::env::var`.
+fn resolve_gemini_oauth_credentials() -> Result<(String, String), String> {
+    let client_id = option_env!("GEMINI_OAUTH_CLIENT_ID")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("GEMINI_OAUTH_CLIENT_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let client_secret = option_env!("GEMINI_OAUTH_CLIENT_SECRET")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("GEMINI_OAUTH_CLIENT_SECRET")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    match (client_id, client_secret) {
+        (Some(id), Some(secret)) => Ok((id, secret)),
+        _ => Err(
+            "GEMINI_OAUTH_CLIENT_ID and GEMINI_OAUTH_CLIENT_SECRET must be set to refresh Gemini OAuth tokens"
+                .to_string(),
+        ),
+    }
+}
 
 /// 使用 refresh_token 刷新 Gemini access token
 ///
 /// Google OAuth access_token 仅有 ~1h 有效期，需要定期用 refresh_token 刷新。
 /// refresh_token 本身不过期（除非用户撤销授权）。
-async fn refresh_gemini_token(refresh_token: &str) -> Option<String> {
+async fn refresh_gemini_token(refresh_token: &str) -> Result<String, String> {
+    let (client_id, client_secret) = resolve_gemini_oauth_credentials()?;
     let client = crate::proxy::http_client::get();
 
     let resp = client
         .post("https://oauth2.googleapis.com/token")
         .form(&[
-            ("client_id", GEMINI_OAUTH_CLIENT_ID),
-            ("client_secret", GEMINI_OAUTH_CLIENT_SECRET),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
             ("refresh_token", refresh_token),
             ("grant_type", "refresh_token"),
         ])
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
-        .ok()?;
+        .map_err(|e| format!("Failed to refresh Gemini OAuth token: {e}"))?;
 
     if !resp.status().is_success() {
-        return None;
+        return Err(format!(
+            "Failed to refresh Gemini OAuth token: HTTP {}",
+            resp.status()
+        ));
     }
 
-    let body: serde_json::Value = resp.json().await.ok()?;
-    body.get("access_token")?.as_str().map(String::from)
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse Gemini OAuth token response: {e}"))?;
+    body.get("access_token")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .ok_or_else(|| "Gemini OAuth token response missing access_token".to_string())
 }
 
 // ── Gemini API 查询 ──────────────────────────────────────
@@ -1886,9 +1918,14 @@ pub async fn get_subscription_quota(tool: &str) -> Result<SubscriptionQuota, Str
                 )),
                 CredentialStatus::Expired | CredentialStatus::RefreshPending => {
                     // Gemini access_token 仅 ~1h 有效，尝试用 refresh_token 刷新
+                    let mut refresh_err: Option<String> = None;
                     if let Some(ref rt) = refresh_token {
-                        if let Some(new_token) = refresh_gemini_token(rt).await {
-                            return query_gemini_quota(&new_token).await;
+                        match refresh_gemini_token(rt).await {
+                            Ok(new_token) => return query_gemini_quota(&new_token).await,
+                            Err(err) => {
+                                log::warn!("[subscription] {err}");
+                                refresh_err = Some(err);
+                            }
                         }
                     }
                     // 刷新失败，尝试用旧 token
@@ -1901,7 +1938,9 @@ pub async fn get_subscription_quota(tool: &str) -> Result<SubscriptionQuota, Str
                     Ok(SubscriptionQuota::error(
                         "gemini",
                         CredentialStatus::Expired,
-                        message.unwrap_or_else(|| "Gemini OAuth token has expired".to_string()),
+                        message
+                            .or(refresh_err)
+                            .unwrap_or_else(|| "Gemini OAuth token has expired".to_string()),
                     ))
                 }
                 CredentialStatus::Valid => {

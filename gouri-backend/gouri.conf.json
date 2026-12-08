@@ -16,7 +16,8 @@
         "minWidth": 900,
         "minHeight": 600,
         "resizable": true,
-        "visible": true,
+        "visible": false,
+        "center": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "trafficLightPosition": {
@@ -26,7 +27,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' gouri:; img-src 'self' gouri: data: blob: https: http:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' gouri: ipc: http://ipc.localhost https: http:"
+      "csp": "default-src 'self' gouri:; img-src 'self' gouri: data: blob: https: http:; script-src 'self' 'sha256-ls27Lc1OytcVawXPVMplz6LyKz2i9KYAVBw3u79qyB4='; style-src 'self' 'unsafe-inline'; connect-src 'self' gouri: ipc: http://ipc.localhost https: http:"
     }
   },
   "bundle": {
