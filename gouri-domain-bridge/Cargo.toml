@@ -1,0 +1,87 @@
+[package]
+name = "cc-switch-domain-bridge"
+version = "4.0.50"
+edition = "2021"
+license = "MIT"
+description = "Zero-Tauri / Zero-WebView Rung 2 C-ABI domain cdylib for CC Switch on Gouri v0.3.0"
+
+[lib]
+name = "cc_switch_domain"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Zero-Tauri / Zero-WRY / Zero-TAO / Zero-WebView pure-Rust shims delegating shell actions to Go Gouri v0.3.0
+tauri = { package = "gouri-tauri-shim", path = "shims/tauri" }
+tauri-plugin-opener = { path = "shims/tauri-plugin-opener" }
+tauri-plugin-dialog = { path = "shims/tauri-plugin-dialog" }
+tauri-plugin-store = { path = "shims/tauri-plugin-store" }
+tauri-plugin-updater = { path = "shims/tauri-plugin-updater" }
+tauri-plugin-window-state = { path = "shims/tauri-plugin-window-state" }
+tauri-plugin-single-instance = { path = "shims/tauri-plugin-single-instance" }
+
+# Pure domain dependencies (from upstream cc-switch, zero GUI/WebView/Cocoa crates)
+serde_json = { version = "1.0", features = ["preserve_order"] }
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5.0"
+dunce = "1"
+toml = "0.8"
+toml_edit = "0.22"
+reqwest = { version = "0.12", features = ["rustls-tls", "json", "stream", "socks"] }
+arboard = "3.6"
+flate2 = "1"
+brotli = "7"
+zstd = "0.13"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "process"] }
+futures = "0.3"
+rmcp = { version = "0.8.5", features = ["client", "transport-async-rw", "transport-sse-client-reqwest", "transport-streamable-http-client-reqwest"] }
+process-wrap = { version = "10.0.2", features = ["tokio1"] }
+async-stream = "0.3"
+bytes = "1.5"
+prost = "0.14"
+axum = "0.7"
+tower = "0.4"
+hyper = { version = "1.0", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "client-legacy"] }
+hyper-rustls = { version = "0.27", features = ["http1", "tls12", "ring", "webpki-tokio"] }
+http = "1"
+http-body-util = "0.1"
+httparse = "1"
+tokio-rustls = "0.26"
+rustls = "0.23"
+webpki-roots = "0.26"
+rustls-native-certs = "0.8"
+regex = "1.10"
+aho-corasick = "1.1"
+rquickjs = { version = "0.8", features = ["array-buffer", "classes"] }
+thiserror = "2.0"
+anyhow = "1.0"
+zip = "2.2"
+serde_yaml = "0.9"
+tempfile = "3"
+url = "2.5"
+auto-launch = "0.5"
+base64 = "0.22"
+png = "0.18"
+rusqlite = { version = "0.31", features = ["bundled", "backup", "hooks"] }
+indexmap = { version = "2", features = ["serde"] }
+rust_decimal = "1.33"
+uuid = { version = "1.11", features = ["v4"] }
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2.6"
+ring = "0.17"
+json5 = "0.4"
+json-five = "0.3.1"
+sys-locale = "0.3"
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+libc = "0.2"
+
+[profile.release]
+codegen-units = 16
+lto = "thin"
+opt-level = "s"
+panic = "unwind"
+strip = "symbols"
