@@ -398,7 +398,7 @@ func buildAssetRouter(cfg core.Config, devMode bool) (*protocol.Router, error) {
 	return protocol.NewFromConfig(cfg, devMode, nil, extraOpts...)
 }
 
-func buildAppIPCPolicy(domainCommands []string, devMode, includeProbe bool) (*ipc.IPCPolicy, error) {
+func buildAppIPCPolicy(domainCommands []string, includeProbe bool) (*ipc.IPCPolicy, error) {
 	defaultRule, err := ipc.ParseTauriCapabilityJSON(embeddedDefaultCap)
 	if err != nil {
 		return nil, fmt.Errorf("parse capabilities/default.json: %w", err)
@@ -408,19 +408,16 @@ func buildAppIPCPolicy(domainCommands []string, devMode, includeProbe bool) (*ip
 		return nil, fmt.Errorf("parse capabilities/tray-panel.json: %w", err)
 	}
 
-	trustedOrigins := []string{"gouri://localhost", "gouri://*"}
-	if devMode {
-		trustedOrigins = append(trustedOrigins, "http://localhost:*", "http://127.0.0.1:*")
-	}
-
 	defaultRule.ID = "default"
-	defaultRule.AllowedOrigins = trustedOrigins
+	defaultRule.Local = true
 	defaultRule.AllowGlobalBridge = true
 	for _, cmd := range domainCommands {
 		if trimmed := strings.TrimSpace(cmd); trimmed != "" {
 			defaultRule.AllowedCommands = append(defaultRule.AllowedCommands, trimmed)
 		}
 	}
+	// "Open folder" buttons go through the Rust domain and handleHostOp.
+	defaultRule.AllowedCommands = append(defaultRule.AllowedCommands, "plugin:opener|open_path")
 	if includeProbe {
 		defaultRule.AllowedCommands = append(defaultRule.AllowedCommands, "__gouri_cuj_report")
 	}
@@ -428,7 +425,7 @@ func buildAppIPCPolicy(domainCommands []string, devMode, includeProbe bool) (*ip
 	defaultRule.DeniedCommands = []string{"plugin:fs|*", "plugin:shell|execute", "plugin:shell|spawn"}
 
 	trayRule.ID = "tray-panel"
-	trayRule.AllowedOrigins = trustedOrigins
+	trayRule.Local = true
 	trayRule.AllowGlobalBridge = true
 	trayRule.AllowedCommands = append(trayRule.AllowedCommands,
 		"tray_panel_*",
@@ -440,6 +437,9 @@ func buildAppIPCPolicy(domainCommands []string, devMode, includeProbe bool) (*ip
 		"get_usage_by_app",
 		"queryProviderUsage",
 	)
+	// These denials are for the tray panel only. A rule read from a capability
+	// file denies its commands in all windows.
+	trayRule.DenyAllWindows = false
 	trayRule.DeniedCommands = []string{
 		"plugin:fs|*",
 		"plugin:shell|*",
@@ -456,6 +456,12 @@ func buildAppIPCPolicy(domainCommands []string, devMode, includeProbe bool) (*ip
 		DefaultDeny: true,
 		Rules:       []ipc.CapabilityRule{defaultRule, trayRule},
 	}, nil
+}
+
+// noAutoUpdate answers in place of the domain library, so that the page offers
+// no update.
+func noAutoUpdate(context.Context, json.RawMessage) (any, error) {
+	return map[string]any{"supported": false, "enabled": false, "downloading": false, "ready": nil, "routingInUse": false}, nil
 }
 
 func registerPlugins(
@@ -527,12 +533,9 @@ func registerPlugins(
 			})
 		}),
 	}
-	if cfg.Plugins != nil && cfg.Plugins.Updater != nil {
-		updaterOpts = append(updaterOpts, updater.WithConfig(updater.Config{
-			PublicKey: cfg.Plugins.Updater.PubKey,
-			Endpoints: cfg.Plugins.Updater.Endpoints,
-		}))
-	}
+	// No endpoints: the servers of the original project would offer the original
+	// application. New versions of this port are on its own release page.
+	router.Bind("get_auto_update_status", noAutoUpdate)
 	updaterPlugin := updater.New(updaterOpts...)
 	if err := updaterPlugin.RegisterOnRouter(router); err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("register updater plugin: %w", err)
@@ -628,8 +631,8 @@ func main() {
 	}
 	cfg.Assets = frontendFS()
 
-	devMode := strings.TrimSpace(os.Getenv("GOURI_DEV")) == "1" || strings.TrimSpace(os.Getenv("GOURI_DEV_URL")) != ""
-	if override := strings.TrimSpace(os.Getenv("GOURI_DEV_URL")); override != "" {
+	devMode := runtime.IsDevelopment()
+	if override := strings.TrimSpace(os.Getenv("GOURI_DEV_URL")); devMode && override != "" {
 		cfg.Build.DevURL = override
 	}
 	probeOut := strings.TrimSpace(os.Getenv("GOURI_CUJ_PROBE_OUT"))
@@ -643,7 +646,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	policy, err := buildAppIPCPolicy(bridge.ListCommands(), devMode, probeOut != "")
+	policy, err := buildAppIPCPolicy(bridge.ListCommands(), probeOut != "")
 	if err != nil {
 		logger.Error("ipc_policy_build_failed", "error", err.Error())
 		os.Exit(1)
@@ -665,6 +668,7 @@ func main() {
 	var winStatePlugin *window_state.Plugin
 	var bridgeInited bool
 	var initialRestoreDone sync.Once
+	var cujProbeStarted sync.Once
 
 	opts := []runtime.AppOption{
 		runtime.WithLogger(logger),
@@ -755,6 +759,12 @@ func main() {
 						_ = wfc.FocusWindow(core.DefaultWindowLabel)
 					}
 				})
+				if probeOut != "" {
+					cujProbeStarted.Do(func() {
+						logger.Info("cuj_probe_started")
+						go runCUJProbe(app, logger)
+					})
+				}
 			}
 		}),
 	}
@@ -792,7 +802,11 @@ func main() {
 
 	if probeOut != "" {
 		router.Bind("__gouri_cuj_report", func(_ context.Context, args json.RawMessage) (any, error) {
-			_ = os.WriteFile(probeOut, args, 0o644)
+			if err := os.WriteFile(probeOut, args, 0o644); err != nil {
+				logger.Error("cuj_probe_write_failed", "error", err.Error())
+				return nil, err
+			}
+			logger.Info("cuj_probe_report_written", "bytes", len(args))
 			return true, nil
 		})
 	}
@@ -865,52 +879,63 @@ func main() {
 		_, _ = bridge.InvokeWindow(core.DefaultWindowLabel, "update_tray_menu", nil)
 	}()
 
-	// Optional automated live WKWebView multi-tab CUJ DOM probe for verification
-	if probeOut != "" {
-		go func() {
-			time.Sleep(3 * time.Second)
-			_ = platformEvalWindow(app, core.DefaultWindowLabel, `(async function(){
-				const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-				const clickBtn = (match) => {
-					const btns = [...document.querySelectorAll('button')];
-					const target = btns.find((b) => {
-						const t = (b.textContent || '').trim();
-						return t === match || t.endsWith(match);
-					});
-					if (target) { target.click(); return true; }
-					return false;
-				};
-				clickBtn('Skip');
-				await wait(400);
-				const tabs = ['Codex', 'Gemini CLI', 'MCP', 'Prompts', 'Settings', 'Back', 'Claude Code'];
-				const visited = [];
-				for (const tab of tabs) {
-					if (clickBtn(tab)) {
-						await wait(450);
-						const snap = window.__GOURI_CUJ_PROBE__.collect();
-						visited.push({
-							tab,
-							textLen: snap.textLen,
-							uncaughtJsErrors: snap.uncaughtJsErrors,
-							consoleErrors: snap.consoleErrors,
-							brokenImages: snap.brokenImages,
-							errorBoundaries: snap.errorBoundaries,
-							errorToasts: snap.errorToasts
-						});
-					}
-				}
-				await wait(400);
-				if (window.__GOURI_CUJ_PROBE__ && window.__GOURI_INTERNALS__) {
-					const r = window.__GOURI_CUJ_PROBE__.collect();
-					r.visitedTabs = visited;
-					window.__GOURI_INTERNALS__.invoke('__gouri_cuj_report', r).catch(() => {});
-				}
-			})();`)
-		}()
-	}
-
 	if err := app.Run(); err != nil {
 		logger.Error("app_run_failed", "error", err.Error())
 		os.Exit(1)
+	}
+}
+
+func runCUJProbe(app core.App, logger *slog.Logger) {
+	// Wait briefly for the SPA to mount after PageLoadFinished before clicking tabs.
+	time.Sleep(1500 * time.Millisecond)
+	err := platformEvalWindow(app, core.DefaultWindowLabel, `(async function(){
+		const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+		const clickBtn = (match) => {
+			const btns = [...document.querySelectorAll('button')];
+			const target = btns.find((b) => {
+				const t = (b.textContent || '').trim();
+				return t === match || t.endsWith(match);
+			});
+			if (target) { target.click(); return true; }
+			return false;
+		};
+		let probeError = '';
+		const visited = [];
+		try {
+			const deadline = Date.now() + 30000;
+			while (Date.now() < deadline && (!window.__GOURI_CUJ_PROBE__ || document.querySelectorAll('button').length === 0)) {
+				await wait(500);
+			}
+			clickBtn('Skip');
+			await wait(400);
+			const tabs = ['Codex', 'Gemini CLI', 'MCP', 'Prompts', 'Settings', 'Back', 'Claude Code'];
+			for (const tab of tabs) {
+				if (clickBtn(tab)) {
+					await wait(450);
+					const snap = window.__GOURI_CUJ_PROBE__.collect();
+					visited.push({
+						tab,
+						textLen: snap.textLen,
+						uncaughtJsErrors: snap.uncaughtJsErrors,
+						consoleErrors: snap.consoleErrors,
+						brokenImages: snap.brokenImages,
+						errorBoundaries: snap.errorBoundaries,
+						errorToasts: snap.errorToasts
+					});
+				}
+			}
+			await wait(400);
+		} catch (err) {
+			probeError = String(err && err.message ? err.message : err);
+		}
+		if (window.__GOURI_CUJ_PROBE__ && window.__GOURI_INTERNALS__) {
+			const r = window.__GOURI_CUJ_PROBE__.collect();
+			r.visitedTabs = visited;
+			if (probeError) r.probeError = probeError;
+			await window.__GOURI_INTERNALS__.invoke('__gouri_cuj_report', r);
+		}
+	})();`)
+	if err != nil {
+		logger.Error("cuj_probe_eval_failed", "error", err.Error())
 	}
 }

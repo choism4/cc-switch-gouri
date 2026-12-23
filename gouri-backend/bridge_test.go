@@ -104,7 +104,7 @@ func TestCapabilityEnforcementAndScopedDirs(t *testing.T) {
 		"tray_panel_state",
 		"tray_panel_action",
 	}
-	policy, err := buildAppIPCPolicy(domainCmds, false, false)
+	policy, err := buildAppIPCPolicy(domainCmds, false)
 	if err != nil {
 		t.Fatalf("buildAppIPCPolicy: %v", err)
 	}
@@ -173,6 +173,32 @@ func TestCapabilityEnforcementAndScopedDirs(t *testing.T) {
 	}
 }
 
+// This port does not ask the servers of the original project for updates, and its
+// page offers none.
+func TestNoUpdateCheck(t *testing.T) {
+	cfg, err := core.ParseConfig(embeddedConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(embeddedConfig), "latest.json") || (cfg.Plugins != nil && cfg.Plugins.Updater != nil) {
+		t.Error("the configuration names an update server")
+	}
+	router := ipc.NewRouter()
+	router.SetPolicy(ipc.AllowAll())
+	up := updater.New(updater.WithCurrentVersion(cfg.Version))
+	if err := up.RegisterOnRouter(router); err != nil {
+		t.Fatal(err)
+	}
+	b := &DomainBridge{router: router, sink: &recordingSink{}}
+	if out := b.handleHostOp("updater_check", `{}`); !strings.Contains(out, "no updater endpoints configured") {
+		t.Errorf("updater_check: %s", out)
+	}
+	status, err := noAutoUpdate(context.Background(), nil)
+	if err != nil || status.(map[string]any)["supported"] != false {
+		t.Errorf("status %v, %v", status, err)
+	}
+}
+
 func TestUpdaterRIDPropagationRoundTrip(t *testing.T) {
 	artifact := []byte("synthetic-cc-switch-update-archive-bytes")
 	sum := sha256.Sum256(artifact)
@@ -206,6 +232,7 @@ func TestUpdaterRIDPropagationRoundTrip(t *testing.T) {
 		updater.WithEndpoints(srv.URL+"/latest.json"),
 		updater.WithDownloadDir(dlDir),
 		updater.WithRequireSHA256(true),
+		updater.WithoutSignatureVerification(), // the test file has no signature
 		updater.WithInstaller(func(_ context.Context, artifactPath string, _ updater.UpdateInfo) error {
 			installedPath = artifactPath
 			return nil
@@ -214,6 +241,12 @@ func TestUpdaterRIDPropagationRoundTrip(t *testing.T) {
 	if err := up.RegisterOnRouter(router); err != nil {
 		t.Fatalf("updater.RegisterOnRouter: %v", err)
 	}
+
+	policy, err := buildAppIPCPolicy(nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router.SetPolicy(policy)
 
 	b := &DomainBridge{router: router, sink: &recordingSink{}}
 
@@ -333,7 +366,7 @@ func TestDomainBridgeAndGouriPluginsParity(t *testing.T) {
 	if len(cmds) < 350 {
 		t.Fatalf("expected >= 350 command names, got %d", len(cmds))
 	}
-	policy, err := buildAppIPCPolicy(cmds, false, false)
+	policy, err := buildAppIPCPolicy(cmds, false)
 	if err != nil {
 		t.Fatalf("buildAppIPCPolicy failed: %v", err)
 	}
@@ -458,5 +491,36 @@ func TestDomainBridgeAndGouriPluginsParity(t *testing.T) {
 	}
 	if resp := call("nonexistent_command_xyz", ""); resp.OK {
 		t.Fatalf("expected error for unknown command, got OK")
+	}
+}
+
+// The Rust domain calls these commands through handleHostOp. The rules of the
+// application must allow all of them.
+func TestHostCommandsAreAllowed(t *testing.T) {
+	policy, err := buildAppIPCPolicy(nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for op, payload := range map[string]string{
+		"opener_open_url":    `{"url":"https://example.com"}`,
+		"opener_open_path":   `{"path":"/tmp"}`,
+		"opener_reveal":      `{"path":"/tmp"}`,
+		"dialog_open_file":   `{}`,
+		"dialog_open_folder": `{}`,
+		"dialog_save_file":   `{}`,
+		"dialog_message":     `{"message":"x"}`,
+		"process_exit":       `{}`,
+		"process_restart":    `{}`,
+		"updater_check":      `{}`,
+		"updater_download":   `{"rid":1}`,
+		"updater_install":    `{"rid":1}`,
+	} {
+		router := ipc.NewRouter()
+		router.SetPolicy(policy)
+		router.SetFallback(func(context.Context, string, json.RawMessage) (any, error) { return true, nil })
+		b := &DomainBridge{router: router, sink: &recordingSink{}}
+		if out := b.handleHostOp(op, payload); !strings.Contains(out, `"ok":true`) {
+			t.Errorf("%s: %s", op, out)
+		}
 	}
 }

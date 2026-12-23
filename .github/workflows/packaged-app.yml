@@ -1,0 +1,123 @@
+name: Packaged app
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release the tested app under this new tag; empty for a check only.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  start:
+    name: Start the packaged app (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Pre-existing on main: gouri-domain-bridge currently builds on macOS only
+      # (missing secret_service / crate::linux_fix on Linux, and missing
+      # winreg / windows_sys / crate::tray_compat on Windows).
+      matrix:
+        os: [macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gouri-backend/go.mod
+          cache-dependency-path: gouri-backend/go.sum
+      - run: pnpm install --frozen-lockfile
+      - name: Build the page
+        env:
+          GOURI: "1"
+        run: pnpm run build:renderer
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gouri-domain-bridge
+      - name: Build the domain library
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path gouri-domain-bridge/Cargo.toml
+          built=gouri-domain-bridge/target/release
+          mkdir -p gouri-backend/frameworks gouri-backend/lib
+          case "$RUNNER_OS" in
+            macOS) cp "$built/libcc_switch_domain.dylib" gouri-backend/frameworks/ ;;
+            Linux) cp "$built/libcc_switch_domain.so" gouri-backend/lib/ ;;
+            Windows) cp "$built/cc_switch_domain.dll" gouri-backend/lib/ ;;
+          esac
+
+      - name: Package the app
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          version="$(cd gouri-backend && go list -m -f '{{.Version}}' github.com/choism4/gouri)"
+          go install "github.com/choism4/gouri/cmd/gouri@$version"
+          "$(go env GOPATH)/bin/gouri" build --dir gouri-backend --out dist-packaged --no-bundle --json > build-report.json
+          cat build-report.json
+
+      - name: Install a display and the web view (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-0 libwebkit2gtk-4.1-0 xvfb xauth dbus-x11 openbox
+
+      - name: Start it and check the page (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24' \
+            bash -c 'openbox & exec node .github/scripts/start-packaged-app.mjs build-report.json'
+
+      - name: Start it and check the page
+        if: runner.os != 'Linux'
+        run: node .github/scripts/start-packaged-app.mjs build-report.json
+
+      - name: Pack the checked app
+        shell: bash
+        run: |
+          mkdir packed
+          case "$RUNNER_OS" in
+            macOS) ditto -c -k --keepParent dist-packaged/*.app packed/CC-Switch-macos-arm64.zip ;;
+            Linux) tar -C dist-packaged -czf packed/CC-Switch-linux-x64.tar.gz . ;;
+            Windows) 7z a ./packed/CC-Switch-windows-x64.zip ./dist-packaged/* ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packed-${{ runner.os }}
+          path: packed
+          if-no-files-found: error
+
+  release:
+    name: Release the checked app
+    needs: start
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: packed
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          cd packed
+          sha256sum -- * > SHA256SUMS.txt
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" \
+            --notes-file ../.github/packaged-app-release.md ./*
